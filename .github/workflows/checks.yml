@@ -48,3 +48,11 @@ jobs:
           name: lint-results
           path: lint-results.json
           retention-days: 5
+
+  catalog:
+    name: Check catalog api
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Catalog api matches plugin.toml
+        run: python3 -I .github/scripts/check-catalog-api.py
