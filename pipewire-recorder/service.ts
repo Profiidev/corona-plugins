@@ -46,6 +46,14 @@ function isSettingKey(key: Value): key is keyof Settings {
   return SETTING_KEYS.some((k) => k === key);
 }
 
+/** A value of the current value's type; select options are checked by `set` */
+function isSettingValue(
+  key: keyof Settings,
+  value: Value
+): value is Settings[keyof Settings] {
+  return typeof get(key) === typeof value;
+}
+
 let current: RecorderSnapshot = initialSnapshot();
 let child: ChildProcess | null = null;
 let enrichChild: ChildProcess | null = null;
@@ -114,15 +122,14 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     if (!isSettingKey(key)) {
       throw new Error(`unknown setting ${String(key)}`);
     }
-    const previous = get(key);
-    if (typeof previous !== typeof value) {
-      throw new Error(`setting ${key} expects a ${typeof previous}`);
+    if (!isSettingValue(key, value)) {
+      throw new Error(`setting ${key} expects a ${typeof get(key)}`);
     }
-    if (previous === value) {
+    if (get(key) === value) {
       return null;
     }
-    // Same type as the current value; `set` falls back to the default for an unknown select option
-    set(key, value as never);
+    // `set` refuses a select value that is not one of its options
+    set(key, value);
     await applySettingChange(key, value);
     return null;
   },
