@@ -3,6 +3,7 @@
 export type PlaybackStatus = 'playing' | 'paused' | 'stopped' | 'unknown';
 export type TrackStatus = 'recording' | 'paused' | 'skipped' | 'invalidated';
 export type DaemonStatus = 'starting' | 'running' | 'stopped' | 'error';
+export type OutputFormat = 'flac' | 'wav' | 'mp3' | 'opus' | 'ogg' | 'm4a';
 
 export type PlayerState = {
   bus: string;
@@ -70,9 +71,15 @@ export type RecorderSnapshot = {
   recording_enabled: boolean;
   capturing: boolean;
   output_dir: string;
+  output_format: OutputFormat;
+  bitrate_kbps: number;
   mpris_player: string;
   pipewire_target: string;
   enforce_unity_volume: boolean;
+  enrichment_enabled: boolean;
+  musicbrainz: boolean;
+  lrclib: boolean;
+  deezer_itunes: boolean;
   player: PlayerState | null;
   pw_node: NodeState | null;
   virtual_sink: VirtualSinkState;
@@ -123,15 +130,27 @@ export function initialSnapshot(defaults?: {
   virtual_sink?: boolean;
   enforce_unity_volume?: boolean;
   recording_enabled?: boolean;
+  output_format?: OutputFormat;
+  bitrate_kbps?: number;
+  enrichment_enabled?: boolean;
+  musicbrainz?: boolean;
+  lrclib?: boolean;
+  deezer_itunes?: boolean;
 }): RecorderSnapshot {
   return {
+    bitrate_kbps: defaults?.bitrate_kbps ?? 320,
     capturing: false,
     daemon: 'starting',
+    deezer_itunes: defaults?.deezer_itunes ?? false,
     enforce_unity_volume: defaults?.enforce_unity_volume ?? true,
+    enrichment_enabled: defaults?.enrichment_enabled ?? false,
     error: null,
     index_count: 0,
+    lrclib: defaults?.lrclib ?? true,
     mpris_player: defaults?.mpris_player ?? 'spotify',
+    musicbrainz: defaults?.musicbrainz ?? true,
     output_dir: defaults?.output_dir ?? '~/Music/Spotify',
+    output_format: defaults?.output_format ?? 'flac',
     pipewire_target: defaults?.pipewire_target ?? 'spotify',
     player: null,
     pw_node: null,
@@ -187,13 +206,19 @@ export function applyEvent(
   switch (event.type) {
     case 'snapshot': {
       return {
+        bitrate_kbps: event.bitrate_kbps,
         capturing: event.capturing,
         daemon: 'running',
+        deezer_itunes: event.deezer_itunes,
         enforce_unity_volume: event.enforce_unity_volume,
+        enrichment_enabled: event.enrichment_enabled,
         error: null,
         index_count: event.index_count,
+        lrclib: event.lrclib,
         mpris_player: event.mpris_player,
+        musicbrainz: event.musicbrainz,
         output_dir: event.output_dir,
+        output_format: event.output_format,
         pipewire_target: event.pipewire_target,
         player: event.player,
         pw_node: event.pw_node,
@@ -226,6 +251,11 @@ export function applyEvent(
       return current;
     }
   }
+}
+
+/** Lossy formats take a bitrate; FLAC and WAV ignore it. */
+export function isLossy(format: OutputFormat): boolean {
+  return format !== 'flac' && format !== 'wav';
 }
 
 export function formatClock(ms: number): string {

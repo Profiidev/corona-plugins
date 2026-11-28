@@ -3,6 +3,7 @@ import {
   applyEvent,
   formatClock,
   initialSnapshot,
+  isLossy,
   linearToPercent,
   parseEvent,
   percentToLinear,
@@ -32,11 +33,17 @@ check('parse ignores log line', parseEvent('INFO started daemon'), null);
 check('parse ignores unknown type', parseEvent('{"type":"bogus"}'), null);
 
 const snapLine = JSON.stringify({
+  bitrate_kbps: 192,
   capturing: true,
+  deezer_itunes: true,
   enforce_unity_volume: true,
+  enrichment_enabled: true,
   index_count: 12,
+  lrclib: false,
   mpris_player: 'spotify',
+  musicbrainz: true,
   output_dir: '/home/user/Music/Spotify',
+  output_format: 'opus',
   pipewire_target: 'spotify',
   player: {
     bus: 'org.mpris.MediaPlayer2.spotify',
@@ -86,6 +93,13 @@ if (parsed) {
 check('daemon running', snap.daemon, 'running');
 check('index count', snap.index_count, 12);
 check('track title', snap.track?.title, 'Digital Love');
+check('output format', snap.output_format, 'opus');
+check('bitrate', snap.bitrate_kbps, 192);
+check('enrichment', snap.enrichment_enabled, true);
+check('fallback', snap.deezer_itunes, true);
+check('lrclib', snap.lrclib, false);
+check('opus is lossy', isLossy('opus'), true);
+check('wav is lossless', isLossy('wav'), false);
 
 const recWidget = widgetSummary(snap);
 check('widget recording state', recWidget.state, 'recording');

@@ -9,7 +9,7 @@ import {
 import { notify } from 'corona/notifications';
 import { pickFiles } from 'corona/desktop';
 import { closePanel, openPanel } from 'corona/surface';
-import { get, onChange, set } from 'corona/settings';
+import { type Settings, get, onChange, set } from 'corona/settings';
 import process, { type ChildProcess } from 'process';
 import type { Context } from 'corona/kit';
 import {
@@ -23,9 +23,35 @@ import { isObject } from './state.ts';
 
 type Args = Record<string, Value>;
 
+const SETTING_KEYS: readonly (keyof Settings)[] = [
+  'autoStart',
+  'outputDir',
+  'outputFormat',
+  'bitrateKbps',
+  'mprisPlayer',
+  'pipewireTarget',
+  'virtualSink',
+  'enforceUnityVolume',
+  'enrichment',
+  'enrichMusicbrainz',
+  'enrichLyrics',
+  'enrichFallback',
+  'trackEndGraceMs',
+  'language',
+  'notifyOnSave',
+  'hideWhenIdle'
+];
+
+function isSettingKey(key: Value): key is keyof Settings {
+  return SETTING_KEYS.some((k) => k === key);
+}
+
 let current: RecorderSnapshot = initialSnapshot();
 let child: ChildProcess | null = null;
+let enrichChild: ChildProcess | null = null;
 let restartRequested = false;
+// The recorder keeps its bitrate in its own config; the first snapshot of each run is checked against the setting
+let bitrateSynced = false;
 let wakeRunner: () => void = () => {};
 
 async function nextWake(): Promise<void> {
@@ -40,6 +66,13 @@ function publish(next: RecorderSnapshot): void {
 }
 
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
+  enrichLibrary: async ({ force }) => {
+    if (enrichChild) {
+      throw new Error('Enrichment is already running');
+    }
+    startEnrich(force === true);
+    return 'Enriching recorded tracks…';
+  },
   getRecent: async ({ limit }) => {
     const n = typeof limit === 'number' && limit > 0 ? Math.round(limit) : 20;
     await sendCommand({ cmd: 'get_recent', limit: n });
@@ -76,10 +109,22 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     await sendCommand({ cmd: 'set_enabled', enabled: on });
     return on ? 'Recording resumed' : 'Recording paused';
   },
-  setNotifyOnSave: async ({ enabled }) => {
-    const on = enabled === true;
-    set('notifyOnSave', on);
-    return on ? 'Save notifications enabled' : 'Save notifications disabled';
+  /** Changes a manifest setting from the panel and applies it to the running recorder. */
+  setSetting: async ({ key, value }) => {
+    if (!isSettingKey(key)) {
+      throw new Error(`unknown setting ${String(key)}`);
+    }
+    const previous = get(key);
+    if (typeof previous !== typeof value) {
+      throw new Error(`setting ${key} expects a ${typeof previous}`);
+    }
+    if (previous === value) {
+      return null;
+    }
+    // Same type as the current value; `set` falls back to the default for an unknown select option
+    set(key, value as never);
+    await applySettingChange(key, value);
+    return null;
   },
   setTarget: async ({ mprisPlayer, pipewireTarget }) => {
     const player = String(mprisPlayer ?? '').trim();
@@ -134,9 +179,15 @@ export default async function main(cx: Context): Promise<void> {
 
 function readInitialSnapshot(): RecorderSnapshot {
   return initialSnapshot({
+    bitrate_kbps: get('bitrateKbps'),
+    deezer_itunes: get('enrichFallback'),
     enforce_unity_volume: get('enforceUnityVolume'),
+    enrichment_enabled: get('enrichment'),
+    lrclib: get('enrichLyrics'),
     mpris_player: get('mprisPlayer') || 'spotify',
+    musicbrainz: get('enrichMusicbrainz'),
     output_dir: get('outputDir') || '~/Music/Spotify',
+    output_format: get('outputFormat'),
     pipewire_target: get('pipewireTarget') || 'spotify',
     recording_enabled: get('autoStart'),
     virtual_sink: get('virtualSink')
@@ -162,14 +213,15 @@ async function answer({ id, method, args }: Call): Promise<void> {
   }
 }
 
-function buildArgs(): string[] {
+/** Global flags shared by `run` and `enrich`, from the plugin settings. */
+function globalArgs(): string[] {
   const args: string[] = [];
   const outputDir = get('outputDir').trim();
   const mprisPlayer = get('mprisPlayer').trim();
   const pipewireTarget = get('pipewireTarget').trim();
   const virtualSink = get('virtualSink');
   const enforceUnity = get('enforceUnityVolume');
-  const autoStart = get('autoStart');
+  const language = get('language');
 
   if (outputDir) {
     args.push('--output-dir', outputDir);
@@ -182,8 +234,25 @@ function buildArgs(): string[] {
   }
   args.push(`--virtual-sink=${virtualSink ? 'true' : 'false'}`);
   args.push(`--enforce-unity-volume=${enforceUnity ? 'true' : 'false'}`);
+  args.push(`--enrichment=${get('enrichment') ? 'true' : 'false'}`);
+  args.push(`--musicbrainz=${get('enrichMusicbrainz') ? 'true' : 'false'}`);
+  args.push(`--lrclib=${get('enrichLyrics') ? 'true' : 'false'}`);
+  args.push(`--deezer-itunes=${get('enrichFallback') ? 'true' : 'false'}`);
+  args.push('--output-format', get('outputFormat'));
+  args.push(
+    '--track-end-grace-ms',
+    String(Math.max(0, Math.round(get('trackEndGraceMs'))))
+  );
+  if (language !== 'auto') {
+    args.push('--language', language);
+  }
+  return args;
+}
+
+function buildArgs(): string[] {
+  const args = globalArgs();
   args.push('run', '--ipc');
-  if (!autoStart) {
+  if (!get('autoStart')) {
     args.push('--paused');
   }
   return args;
@@ -208,12 +277,37 @@ function triggerRestart(): void {
   }
 }
 
-async function applySettingChange(
-  key: string,
-  value: boolean | string
-): Promise<void> {
+async function sendOutputFormat(): Promise<void> {
+  await sendCommand({
+    bitrate_kbps: Math.round(get('bitrateKbps')),
+    cmd: 'set_output_format',
+    format: get('outputFormat')
+  });
+}
+
+async function applySettingChange(key: string, value: Value): Promise<void> {
   try {
     switch (key) {
+      case 'enrichment': {
+        await sendCommand({ cmd: 'set_enrichment', enabled: value === true });
+        break;
+      }
+      case 'enrichMusicbrainz':
+      case 'enrichLyrics':
+      case 'enrichFallback': {
+        await sendCommand({
+          cmd: 'set_enrichment_providers',
+          deezer_itunes: get('enrichFallback'),
+          lrclib: get('enrichLyrics'),
+          musicbrainz: get('enrichMusicbrainz')
+        });
+        break;
+      }
+      case 'outputFormat':
+      case 'bitrateKbps': {
+        await sendOutputFormat();
+        break;
+      }
       case 'virtualSink': {
         await sendCommand({
           cmd: 'set_virtual_sink',
@@ -239,7 +333,9 @@ async function applySettingChange(
         });
         break;
       }
-      case 'outputDir': {
+      case 'outputDir':
+      case 'trackEndGraceMs':
+      case 'language': {
         triggerRestart();
         break;
       }
@@ -259,6 +355,7 @@ async function runSupervisor(cx: Context): Promise<void> {
 
   while (true) {
     restartRequested = false;
+    bitrateSynced = false;
     const wake = nextWake();
     publish({
       ...current,
@@ -344,6 +441,15 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   publish(applyEvent(current, event));
 
   switch (event.type) {
+    case 'snapshot': {
+      if (!bitrateSynced) {
+        bitrateSynced = true;
+        if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
+          void sendOutputFormat().catch(() => {});
+        }
+      }
+      break;
+    }
     case 'recent_tracks': {
       setState('recent', event.entries);
       break;
@@ -362,7 +468,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
         void notify({
           body: `${entry.artist} – ${entry.title} (${formatClock(entry.duration_ms)})`,
           icon: 'media-record',
-          summary: 'Track saved (FLAC)'
+          summary: `Track saved (${fileExtension(entry.file_path)})`
         });
       }
       break;
@@ -378,11 +484,79 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       setState('msg', `✗ ${event.message}`);
       break;
     }
-    case 'snapshot':
     default: {
       break;
     }
   }
+}
+
+function fileExtension(path: string): string {
+  const dot = path.lastIndexOf('.');
+  return dot > path.lastIndexOf('/')
+    ? path.slice(dot + 1).toUpperCase()
+    : 'audio';
+}
+
+/** Runs `pipewire-recorder enrich` over the recorded FLAC files, streaming progress into `msg`. */
+function startEnrich(force: boolean): void {
+  const args = [...globalArgs(), 'enrich'];
+  if (force) {
+    args.push('--force');
+  }
+  const proc = process.spawn('pipewire-recorder', args);
+  enrichChild = proc;
+  setState('enriching', true);
+
+  void (async () => {
+    let summary: string | null = null;
+    let lastErr: string | null = null;
+    try {
+      const errLoop = (async () => {
+        for (
+          let line = await proc.readErrLine();
+          line !== null;
+          line = await proc.readErrLine()
+        ) {
+          const clean = line.trim();
+          // Only per-file FAIL lines and the final error, not log lines
+          if (/^\[\d+\/\d+\]/.test(clean) || clean.startsWith('Error')) {
+            lastErr = clean;
+            setState('msg', `✗ ${clean}`);
+          }
+        }
+      })();
+      for (
+        let line = await proc.readLine();
+        line !== null;
+        line = await proc.readLine()
+      ) {
+        const clean = line.trim();
+        // Tracing logs share stdout with the results; show only progress and summary lines
+        if (
+          clean.startsWith('Enrich summary') ||
+          clean.startsWith('No matching')
+        ) {
+          summary = clean;
+          setState('msg', clean);
+        } else if (/^\[\d+\/\d+\]/.test(clean)) {
+          setState('msg', clean);
+        }
+      }
+      await errLoop;
+      const status = await proc.wait();
+      setState(
+        'msg',
+        status.code === 0
+          ? (summary ?? 'Enrichment finished')
+          : `✗ ${summary ?? lastErr ?? `enrich exited with code ${status.code}`}`
+      );
+    } catch (error) {
+      setState('msg', `✗ ${message(error)}`);
+    } finally {
+      enrichChild = null;
+      setState('enriching', false);
+    }
+  })();
 }
 
 function message(error: unknown): string {
