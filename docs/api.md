@@ -1,6 +1,6 @@
 # Writing corona plugins (plugin API 2)
 
-A plugin extends corona with bar widgets, panels and a background service, written in JavaScript or TypeScript. Plugin API 2 runs on `corona_js`, built on rquickjs 0.14. Corona loads only API 2 plugins; a plugin without `api = 2` is refused with "written for plugin API 1, corona runs API 2". If you are porting an API 1 plugin, read [Appendix: porting from API 1](#appendix-porting-from-api-1).
+A plugin extends corona with bar widgets, panels and a background service, written in JavaScript or TypeScript. Plugin API 2 runs on `corona_js`, built on rquickjs 0.14. Corona loads every plugin API from its oldest supported one to the newest it runs, currently only API 2. A plugin outside that range is refused, for example "written for plugin API 1, corona loads API 2 to 2". See [Plugin API versions](#plugin-api-versions) for when to raise `api`. If you are porting an API 1 plugin, read [Appendix: porting from API 1](#appendix-porting-from-api-1).
 
 This guide is the author's reference: the manifest, the three kinds of script, every module a plugin can import, and the limits it runs under. The exact types are always the generated ones: run `corona types <plugin dir>` to write `corona.d.ts` next to the manifest (loading the plugin does the same). It declares only the corona modules the manifest grants. It writes no `jsconfig.json`; add your own `tsconfig.json` or `jsconfig.json` if your editor needs one.
 
@@ -107,7 +107,7 @@ network = { hosts = ["${setting:server}"] }
 | -------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `id`           | string, required  | Reverse-DNS identity, e.g. `com.example.inbox`. Letters, digits, `.`, `_`, `-`. Namespaces widgets, panels, storage and approvals. |
 | `name`         | string, required  | Shown in menus and the permission prompt.                                                                                          |
-| `api`          | integer, required | Must be `2`. Left out it counts as `1` and the plugin is refused.                                                                  |
+| `api`          | integer, required | The plugin API it is written for, currently `2` ([versions](#plugin-api-versions)). Left out it counts as `1` and is refused.      |
 | `version`      | string            | Semantic version.                                                                                                                  |
 | `description`  | string            | One line, shown in the settings app.                                                                                               |
 | `widgets`      | table             | Bar widgets by name. A bar lists one as `<id>:<name>` (`widget_type = "com.example.inbox:count"`).                                 |
@@ -971,6 +971,27 @@ A `ChildProcess` is the leader of its own process group. When its handle is drop
 - **Call the service** with `corona ipc plugin <id> <method> [json]`.
 - **Types:** `corona types <plugin dir>` writes `corona.d.ts`.
 - **Logs:** `console.*` output and unhandled rejections go to the corona shell process logs.
+
+### Plugin API versions
+
+Corona's plugin API goes up with every change a plugin can depend on: a new `plugin.toml` field or table, a new `corona/*` module, or a new or changed function, element or type in the JS API. Set `api` to the oldest API that has everything your plugin uses. Raise it when you start using something newer.
+
+A git source lists `api` in every `catalog.toml` row, and it must match the plugin's `plugin.toml`. A row without `api` is skipped.
+
+```toml
+[[plugin]]
+id = "com.example.inbox"
+name = "Inbox"
+version = "1.1.0"
+api = 2
+```
+
+Corona reads the catalog `api` before it installs or updates a plugin. If the row needs a newer API than the local corona runs:
+
+- An installed copy stays as it is, and the settings app tags it "Needs newer corona". It updates on the first update after corona catches up.
+- A plugin that is not installed cannot be enabled yet.
+
+So a correct `api` lets users on an older corona keep the last version that works for them. A plugin that uses newer features but still declares an old `api` gets installed by older coronas, and loading it fails there.
 
 ---
 
