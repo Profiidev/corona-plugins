@@ -169,6 +169,8 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
 
 export default async function main(cx: Context): Promise<void> {
   publish(readInitialSnapshot());
+  // State outlives the service; drop the last run's feedback line
+  setState('msg', null);
 
   onCall((call) => {
     void answer(call);
