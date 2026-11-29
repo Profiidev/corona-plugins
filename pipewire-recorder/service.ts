@@ -9,7 +9,8 @@ import {
 import { notify } from 'corona/notifications';
 import { pickFiles } from 'corona/desktop';
 import { closePanel, openPanel } from 'corona/surface';
-import { get, onChange, set } from 'corona/settings';
+import { type Settings, all, get, onChange, set } from 'corona/settings';
+import path from 'path';
 import process, { type ChildProcess } from 'process';
 import type { Context } from 'corona/kit';
 import {
@@ -23,9 +24,24 @@ import { isObject } from './state.ts';
 
 type Args = Record<string, Value>;
 
+function isSettingKey(key: Value): key is keyof Settings {
+  return typeof key === 'string' && Object.hasOwn(all(), key);
+}
+
+/** A value of the current value's type; select options are checked by `set` */
+function isSettingValue(
+  key: keyof Settings,
+  value: Value
+): value is Settings[keyof Settings] {
+  return typeof get(key) === typeof value;
+}
+
 let current: RecorderSnapshot = initialSnapshot();
 let child: ChildProcess | null = null;
+let enrichChild: ChildProcess | null = null;
 let restartRequested = false;
+// The recorder keeps its bitrate in its own config; the first snapshot of each run is checked against the setting
+let bitrateSynced = false;
 let wakeRunner: () => void = () => {};
 
 async function nextWake(): Promise<void> {
@@ -39,7 +55,23 @@ function publish(next: RecorderSnapshot): void {
   setState('recorder', current);
 }
 
+type EnrichMode = 'default' | 'recheck' | 'force';
+
+function parseEnrichMode(mode: Value): EnrichMode {
+  if (mode === 'recheck' || mode === 'force') {
+    return mode;
+  }
+  return 'default';
+}
+
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
+  enrichLibrary: async ({ mode }) => {
+    if (enrichChild) {
+      throw new Error('Enrichment is already running');
+    }
+    startEnrich(parseEnrichMode(mode));
+    return 'Enriching recorded tracks…';
+  },
   getRecent: async ({ limit }) => {
     const n = typeof limit === 'number' && limit > 0 ? Math.round(limit) : 20;
     await sendCommand({ cmd: 'get_recent', limit: n });
@@ -60,7 +92,6 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       return null;
     }
     set('outputDir', dir);
-    triggerRestart();
     return `Output folder: ${dir}`;
   },
   refreshStreams: async () => {
@@ -76,10 +107,20 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     await sendCommand({ cmd: 'set_enabled', enabled: on });
     return on ? 'Recording resumed' : 'Recording paused';
   },
-  setNotifyOnSave: async ({ enabled }) => {
-    const on = enabled === true;
-    set('notifyOnSave', on);
-    return on ? 'Save notifications enabled' : 'Save notifications disabled';
+  /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
+  setSetting: async ({ key, value }) => {
+    if (!isSettingKey(key)) {
+      throw new Error(`unknown setting ${String(key)}`);
+    }
+    if (!isSettingValue(key, value)) {
+      throw new Error(`setting ${key} expects a ${typeof get(key)}`);
+    }
+    if (get(key) === value) {
+      return null;
+    }
+    // `set` refuses a select value that is not one of its options
+    set(key, value);
+    return null;
   },
   setTarget: async ({ mprisPlayer, pipewireTarget }) => {
     const player = String(mprisPlayer ?? '').trim();
@@ -89,17 +130,11 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     }
     set('mprisPlayer', player);
     set('pipewireTarget', target);
-    await sendCommand({
-      cmd: 'set_target',
-      mpris_player: player,
-      pipewire_target: target
-    });
     return `Target: ${player} / ${target}`;
   },
   setVirtualSink: async ({ enabled }) => {
     const on = enabled === true;
     set('virtualSink', on);
-    await sendCommand({ cmd: 'set_virtual_sink', enabled: on });
     return on
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
@@ -117,6 +152,9 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
 
 export default async function main(cx: Context): Promise<void> {
   publish(readInitialSnapshot());
+  // State outlives the service; drop the last run's feedback line and an enrich it killed
+  setState('msg', null);
+  setState('enriching', false);
 
   onCall((call) => {
     void answer(call);
@@ -133,12 +171,21 @@ export default async function main(cx: Context): Promise<void> {
 }
 
 function readInitialSnapshot(): RecorderSnapshot {
+  const language = get('language');
   return initialSnapshot({
+    bitrate_kbps: get('bitrateKbps'),
+    deezer_itunes: get('enrichFallback'),
     enforce_unity_volume: get('enforceUnityVolume'),
-    mpris_player: get('mprisPlayer') || 'spotify',
-    output_dir: get('outputDir') || '~/Music/Spotify',
-    pipewire_target: get('pipewireTarget') || 'spotify',
+    enrichment_enabled: get('enrichment'),
+    language: language === 'auto' ? 'en' : language,
+    lrclib: get('enrichLyrics'),
+    mpris_player: get('mprisPlayer').trim(),
+    musicbrainz: get('enrichMusicbrainz'),
+    output_dir: get('outputDir') || '~/Music/Recordings',
+    output_format: get('outputFormat'),
+    pipewire_target: get('pipewireTarget').trim(),
     recording_enabled: get('autoStart'),
+    track_end_grace_ms: Math.max(0, Math.round(get('trackEndGraceMs'))),
     virtual_sink: get('virtualSink')
   });
 }
@@ -162,28 +209,44 @@ async function answer({ id, method, args }: Call): Promise<void> {
   }
 }
 
-function buildArgs(): string[] {
+/** Global flags shared by `run` and `enrich`, from the plugin settings. */
+function globalArgs(): string[] {
   const args: string[] = [];
   const outputDir = get('outputDir').trim();
   const mprisPlayer = get('mprisPlayer').trim();
   const pipewireTarget = get('pipewireTarget').trim();
   const virtualSink = get('virtualSink');
   const enforceUnity = get('enforceUnityVolume');
-  const autoStart = get('autoStart');
+  const language = get('language');
 
   if (outputDir) {
     args.push('--output-dir', outputDir);
   }
-  if (mprisPlayer) {
-    args.push('--player', mprisPlayer);
-  }
-  if (pipewireTarget) {
-    args.push('--pipewire-target', pipewireTarget);
-  }
+  args.push('--player', mprisPlayer);
+  args.push('--pipewire-target', pipewireTarget);
   args.push(`--virtual-sink=${virtualSink ? 'true' : 'false'}`);
   args.push(`--enforce-unity-volume=${enforceUnity ? 'true' : 'false'}`);
+  args.push(`--enrichment=${get('enrichment') ? 'true' : 'false'}`);
+  args.push(`--musicbrainz=${get('enrichMusicbrainz') ? 'true' : 'false'}`);
+  args.push(`--lrclib=${get('enrichLyrics') ? 'true' : 'false'}`);
+  args.push(`--deezer-itunes=${get('enrichFallback') ? 'true' : 'false'}`);
+  args.push(
+    '--recheck-after-days',
+    String(Math.max(0, Math.round(get('enrichRecheckDays'))))
+  );
+  args.push('--output-format', get('outputFormat'));
+  args.push(
+    '--track-end-grace-ms',
+    String(Math.max(0, Math.round(get('trackEndGraceMs'))))
+  );
+  args.push('--language', language === 'auto' ? '' : language);
+  return args;
+}
+
+function buildArgs(): string[] {
+  const args = globalArgs();
   args.push('run', '--ipc');
-  if (!autoStart) {
+  if (!get('autoStart')) {
     args.push('--paused');
   }
   return args;
@@ -208,12 +271,37 @@ function triggerRestart(): void {
   }
 }
 
-async function applySettingChange(
-  key: string,
-  value: boolean | string
-): Promise<void> {
+async function sendOutputFormat(): Promise<void> {
+  await sendCommand({
+    bitrate_kbps: Math.round(get('bitrateKbps')),
+    cmd: 'set_output_format',
+    format: get('outputFormat')
+  });
+}
+
+async function applySettingChange(key: string, value: Value): Promise<void> {
   try {
     switch (key) {
+      case 'enrichment': {
+        await sendCommand({ cmd: 'set_enrichment', enabled: value === true });
+        break;
+      }
+      case 'enrichMusicbrainz':
+      case 'enrichLyrics':
+      case 'enrichFallback': {
+        await sendCommand({
+          cmd: 'set_enrichment_providers',
+          deezer_itunes: get('enrichFallback'),
+          lrclib: get('enrichLyrics'),
+          musicbrainz: get('enrichMusicbrainz')
+        });
+        break;
+      }
+      case 'outputFormat':
+      case 'bitrateKbps': {
+        await sendOutputFormat();
+        break;
+      }
       case 'virtualSink': {
         await sendCommand({
           cmd: 'set_virtual_sink',
@@ -230,17 +318,32 @@ async function applySettingChange(
       }
       case 'mprisPlayer':
       case 'pipewireTarget': {
-        const player = get('mprisPlayer').trim() || 'spotify';
-        const target = get('pipewireTarget').trim() || 'spotify';
         await sendCommand({
           cmd: 'set_target',
-          mpris_player: player,
-          pipewire_target: target
+          mpris_player: get('mprisPlayer').trim(),
+          pipewire_target: get('pipewireTarget').trim()
         });
         break;
       }
       case 'outputDir': {
-        triggerRestart();
+        const dir = String(value).trim();
+        if (dir) {
+          await sendCommand({ cmd: 'set_output_dir', output_dir: dir });
+        }
+        break;
+      }
+      case 'trackEndGraceMs': {
+        await sendCommand({
+          cmd: 'set_track_end_grace',
+          track_end_grace_ms: Math.max(0, Math.round(Number(value)))
+        });
+        break;
+      }
+      case 'language': {
+        await sendCommand({
+          cmd: 'set_language',
+          language: value === 'auto' ? null : String(value)
+        });
         break;
       }
       default: {
@@ -259,6 +362,7 @@ async function runSupervisor(cx: Context): Promise<void> {
 
   while (true) {
     restartRequested = false;
+    bitrateSynced = false;
     const wake = nextWake();
     publish({
       ...current,
@@ -344,6 +448,15 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   publish(applyEvent(current, event));
 
   switch (event.type) {
+    case 'snapshot': {
+      if (!bitrateSynced) {
+        bitrateSynced = true;
+        if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
+          void sendOutputFormat().catch(() => {});
+        }
+      }
+      break;
+    }
     case 'recent_tracks': {
       setState('recent', event.entries);
       break;
@@ -362,7 +475,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
         void notify({
           body: `${entry.artist} – ${entry.title} (${formatClock(entry.duration_ms)})`,
           icon: 'media-record',
-          summary: 'Track saved (FLAC)'
+          summary: `Track saved (${path.extname(entry.file_path).slice(1).toUpperCase() || 'audio'})`
         });
       }
       break;
@@ -378,11 +491,82 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       setState('msg', `✗ ${event.message}`);
       break;
     }
-    case 'snapshot':
     default: {
       break;
     }
   }
+}
+
+/** Runs `pipewire-recorder enrich` over the recorded FLAC files, streaming progress into `msg`. */
+function startEnrich(mode: EnrichMode): void {
+  const args = [...globalArgs(), 'enrich'];
+  if (mode === 'recheck') {
+    args.push('--recheck');
+  } else if (mode === 'force') {
+    args.push('--force');
+  }
+  const proc = process.spawn('pipewire-recorder', args);
+  enrichChild = proc;
+  setState('enriching', true);
+
+  void (async () => {
+    let summary: string | null = null;
+    let lastErr: string | null = null;
+    let lastStderr: string | null = null;
+    try {
+      const errLoop = (async () => {
+        for (
+          let line = await proc.readErrLine();
+          line !== null;
+          line = await proc.readErrLine()
+        ) {
+          const clean = line.trim();
+          if (clean) {
+            lastStderr = clean;
+          }
+          // Only per-file FAIL lines and the final error, not log lines
+          if (/^\[\d+\/\d+\]/.test(clean) || clean.startsWith('Error')) {
+            lastErr = clean;
+            setState('msg', `✗ ${clean}`);
+          }
+        }
+      })();
+      for (
+        let line = await proc.readLine();
+        line !== null;
+        line = await proc.readLine()
+      ) {
+        const clean = line.trim();
+        // Tracing logs share stdout with the results; show only progress and summary lines
+        if (
+          clean.startsWith('Enrich summary') ||
+          clean.startsWith('No matching')
+        ) {
+          summary = clean;
+          setState('msg', clean);
+        } else if (/^\[\d+\/\d+\]/.test(clean)) {
+          setState('msg', clean);
+        }
+      }
+      await errLoop;
+      const status = await proc.wait();
+      const exitDetail =
+        status.code !== null
+          ? `enrich exited with code ${status.code}`
+          : `enrich terminated by signal ${status.signal}`;
+      setState(
+        'msg',
+        status.code === 0
+          ? (summary ?? 'Enrichment finished')
+          : `✗ ${summary ?? lastErr ?? lastStderr ?? exitDetail}`
+      );
+    } catch (error) {
+      setState('msg', `✗ ${message(error)}`);
+    } finally {
+      enrichChild = null;
+      setState('enriching', false);
+    }
+  })();
 }
 
 function message(error: unknown): string {

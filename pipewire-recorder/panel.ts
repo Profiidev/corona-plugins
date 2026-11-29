@@ -10,9 +10,19 @@ import {
   h_flex,
   v_flex
 } from 'corona/base';
-import { Button, Icon, Switch, Tab, TabBar } from 'corona/component';
+import {
+  Button,
+  Icon,
+  Input,
+  InputState,
+  NumberInput,
+  Select,
+  Switch,
+  Tab,
+  TabBar
+} from 'corona/component';
 import { type Value, call } from 'corona/plugin';
-import { get } from 'corona/settings';
+import { type Settings, get } from 'corona/settings';
 import { closePanel } from 'corona/surface';
 import {
   type AudioNode,
@@ -24,10 +34,17 @@ import {
   type RecorderSnapshot,
   type TrackState,
   formatClock,
+  isLossy,
   linearToPercent,
   percentToLinear
 } from './protocol.ts';
-import { message, recentTracks, snapshot, streams } from './state.ts';
+import {
+  enriching,
+  message,
+  recentTracks,
+  snapshot,
+  streams
+} from './state.ts';
 import {
   ONLINE_DOT,
   RECORDING_DOT,
@@ -39,17 +56,60 @@ import {
 
 const TABS = ['Live', 'Recent', 'Streams'];
 
+const FORMATS = [
+  { id: 'flac', label: 'FLAC (lossless)' },
+  { id: 'wav', label: 'WAV (lossless)' },
+  { id: 'mp3', label: 'MP3' },
+  { id: 'opus', label: 'Opus' },
+  { id: 'ogg', label: 'Ogg Vorbis' },
+  { id: 'm4a', label: 'M4A (AAC)' }
+];
+
+const LANGUAGES = [
+  { id: 'auto', label: 'System' },
+  { id: 'en', label: 'English' },
+  { id: 'de', label: 'Deutsch' }
+];
+
 /** Live status, listening loopback volume, recent FLAC recordings, and stream selection. */
 export default class Panel extends View {
   declare private tab: number;
+  declare private page: 'main' | 'settings';
+  declare private playerInput: InputState;
+  declare private targetInput: InputState;
+  declare private bitrateInput: InputState;
+  declare private recheckDaysInput: InputState;
+  declare private graceInput: InputState;
   declare private busy: Set<string>;
   declare private volume: SliderState;
   declare private dragging: boolean;
 
   public init(_props: Props | undefined, cx: Context): void {
     this.tab = 0;
+    this.page = 'main';
     this.busy = new Set();
     this.dragging = false;
+
+    this.playerInput = InputState('vlc', get('mprisPlayer'));
+    this.targetInput = InputState('vlc', get('pipewireTarget'));
+    const commitTarget = (_e: unknown, cx: Context): void => {
+      // Saved as settings, so a change sticks while the recorder is offline too
+      const mprisPlayer = this.playerInput.value().trim();
+      const pipewireTarget = this.targetInput.value().trim();
+      this.setSetting('mprisPlayer', mprisPlayer, cx);
+      this.setSetting('pipewireTarget', pipewireTarget, cx);
+    };
+    for (const input of [this.playerInput, this.targetInput]) {
+      input.on('submit', commitTarget);
+      input.on('blur', commitTarget);
+    }
+
+    this.bitrateInput = numberState(32, 1024, 32, get('bitrateKbps'));
+    this.recheckDaysInput = numberState(0, 365, 1, get('enrichRecheckDays'));
+    this.graceInput = numberState(0, 30_000, 500, get('trackEndGraceMs'));
+    this.commitNumber(this.bitrateInput, 'bitrateKbps', 32, 1024);
+    this.commitNumber(this.recheckDaysInput, 'enrichRecheckDays', 0, 365);
+    this.commitNumber(this.graceInput, 'trackEndGraceMs', 0, 30_000);
 
     this.volume = SliderState.new({ max: 100, min: 0, value: 100 });
     this.volume.on('change', (val) => {
@@ -98,26 +158,32 @@ export default class Panel extends View {
       .size_full()
       .p_2()
       .gap_3()
-      .child(this.header(snap, theme))
-      .child(
-        new TabBar('pwr-tabs')
-          .flex_none()
-          .self_start()
-          .variant('segmented')
-          .selected_index(this.tab)
-          .on_change((index, cx) => {
-            this.tab = index;
-            if (index === 1) {
-              this.run('getRecent', { limit: 25 }, cx);
-            } else if (index === 2) {
-              this.run('refreshStreams', null, cx);
-            }
-            cx.notify();
-          })
-          .children(
-            TABS.map((label) => new Tab().cursor_pointer().label(label))
-          )
+      .child(this.header(snap, theme));
+
+    if (this.page === 'settings') {
+      root.child(
+        scroll('pwr-settings').children(this.settingsPage(snap, theme))
       );
+      return this.withStatus(root, status, theme);
+    }
+
+    root.child(
+      new TabBar('pwr-tabs')
+        .flex_none()
+        .self_start()
+        .variant('segmented')
+        .selected_index(this.tab)
+        .on_change((index, cx) => {
+          this.tab = index;
+          if (index === 1) {
+            this.run('getRecent', { limit: 25 }, cx);
+          } else if (index === 2) {
+            this.run('refreshStreams', null, cx);
+          }
+          cx.notify();
+        })
+        .children(TABS.map((label) => new Tab().cursor_pointer().label(label)))
+    );
 
     if (!snap || snap.daemon === 'starting') {
       root.child(empty(theme, 'Starting pipewire-recorder…'));
@@ -135,6 +201,14 @@ export default class Panel extends View {
       );
     }
 
+    return this.withStatus(root, status, theme);
+  }
+
+  private withStatus(
+    root: Element<'div'>,
+    status: string | null,
+    theme: Theme
+  ): Element {
     if (status) {
       root.child(
         div()
@@ -149,6 +223,297 @@ export default class Panel extends View {
     }
 
     return root;
+  }
+
+  private openSettings(cx: Context): void {
+    // Settings may have changed in the settings app since the inputs were filled
+    this.playerInput.set_value(get('mprisPlayer'));
+    this.targetInput.set_value(get('pipewireTarget'));
+    this.bitrateInput.set_value(String(get('bitrateKbps')));
+    this.recheckDaysInput.set_value(String(get('enrichRecheckDays')));
+    this.graceInput.set_value(String(get('trackEndGraceMs')));
+    this.page = 'settings';
+    cx.notify();
+  }
+
+  private commitNumber(
+    input: InputState,
+    key: 'bitrateKbps' | 'enrichRecheckDays' | 'trackEndGraceMs',
+    min: number,
+    max: number
+  ): void {
+    const commit = (_e: unknown, cx: Context): void => {
+      const raw = input.value().trim();
+      const parsed = raw ? Number(raw) : Number.NaN;
+      if (!Number.isFinite(parsed)) {
+        input.set_value(String(get(key)));
+        return;
+      }
+      const value = Math.max(min, Math.min(max, Math.round(parsed)));
+      input.set_value(String(value));
+      this.setSetting(key, value, cx);
+    };
+    input.on('submit', commit);
+    input.on('blur', commit);
+  }
+
+  private setSetting(key: keyof Settings, value: Value, cx: Context): void {
+    if (get(key) !== value) {
+      this.run('setSetting', { key, value }, cx);
+    }
+  }
+
+  private switchRow(
+    theme: Theme,
+    key: keyof Settings,
+    title: string,
+    desc: string
+  ): Element {
+    return row(
+      theme,
+      title,
+      desc,
+      new Switch(`pwr-set-${key}`)
+        .size('small')
+        .checked(get(key) === true)
+        .on_change((on, cx) => this.setSetting(key, on, cx))
+    );
+  }
+
+  private settingsPage(snap: RecorderSnapshot | null, theme: Theme): Element[] {
+    const running = snap?.daemon === 'running';
+    const outputDir = running ? snap.output_dir : get('outputDir');
+    const format = get('outputFormat');
+    const bitrateDesc = !isLossy(format)
+      ? 'Ignored for lossless formats'
+      : running && snap.bitrate_kbps !== get('bitrateKbps')
+        ? `Clamped by the codec to ${snap.bitrate_kbps} kbps`
+        : 'Target bitrate of lossy formats';
+    const isEnriching = enriching();
+
+    return [
+      section(
+        theme,
+        'Recording',
+        group(theme, [
+          this.switchRow(
+            theme,
+            'autoStart',
+            'Start automatically',
+            'Record as soon as the recorder starts'
+          ),
+          this.switchRow(
+            theme,
+            'notifyOnSave',
+            'Save notifications',
+            'Show a desktop notification when a track is saved'
+          ),
+          this.switchRow(
+            theme,
+            'hideWhenIdle',
+            'Hide bar button when idle',
+            'Show the bar button only while recording'
+          )
+        ])
+      ),
+      section(
+        theme,
+        'Output',
+        group(theme, [
+          h_flex()
+            .items_center()
+            .gap_2()
+            .child(text(theme, 'Output folder', outputDir))
+            .child(
+              iconButton('pwr-copy-dir', 'icons/copy.svg', 'Copy path')
+                .ghost()
+                .on_click((_e, cx) => {
+                  cx.write_to_clipboard(outputDir);
+                })
+            )
+            .child(
+              new Button('pwr-pick-dir')
+                .cursor_pointer()
+                .outline()
+                .size('small')
+                .label('Choose')
+                .on_click((_e, cx) => this.run('pickOutputDir', null, cx))
+            ),
+          row(
+            theme,
+            'Format',
+            isLossy(format) ? 'Lossy, needs ffmpeg' : 'Lossless',
+            new Select(
+              'pwr-format',
+              () => FORMATS,
+              (r) => div().child(r.label),
+              (id, cx) => this.setSetting('outputFormat', id, cx)
+            )
+              .w_40()
+              .value(format)
+          ),
+          row(
+            theme,
+            'Bitrate (kbps)',
+            bitrateDesc,
+            new NumberInput(this.bitrateInput).w_32().disabled(!isLossy(format))
+          )
+        ])
+      ),
+      section(
+        theme,
+        'Source',
+        group(theme, [
+          row(
+            theme,
+            'MPRIS player',
+            'D-Bus player name, e.g. firefox, vlc',
+            new Input(this.playerInput).w_40()
+          ),
+          row(
+            theme,
+            'PipeWire stream',
+            'App, binary, node name or serial',
+            new Input(this.targetInput).w_40()
+          ),
+          div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child('Or click a detected player on the Streams tab.')
+        ])
+      ),
+      section(
+        theme,
+        'Volume',
+        group(theme, [
+          this.switchRow(
+            theme,
+            'virtualSink',
+            'Virtual capture sink',
+            'Record at 100%, listen through a separate loopback'
+          ),
+          this.switchRow(
+            theme,
+            'enforceUnityVolume',
+            'Enforce 100% stream volume',
+            'Reset volume at track start, discard attenuated takes'
+          )
+        ])
+      ),
+      section(
+        theme,
+        'Metadata',
+        group(theme, [
+          this.switchRow(
+            theme,
+            'enrichment',
+            'Online enrichment',
+            'Genre, date, ISRC, lyrics and covers for new tracks'
+          ),
+          this.switchRow(
+            theme,
+            'enrichMusicbrainz',
+            'MusicBrainz',
+            'Tags, genre and cover art (Cover Art Archive)'
+          ),
+          this.switchRow(
+            theme,
+            'enrichLyrics',
+            'LRCLIB lyrics',
+            'Synced and plain lyrics'
+          ),
+          this.switchRow(
+            theme,
+            'enrichFallback',
+            'Deezer/iTunes fallback',
+            'Fills genre, date, ISRC and covers MusicBrainz missed'
+          ),
+          row(
+            theme,
+            'Recheck interval (days)',
+            'Re-query checked tracks after N days; 0 = off',
+            new NumberInput(this.recheckDaysInput).w_32()
+          ),
+          v_flex()
+            .gap_2()
+            .child(
+              text(
+                theme,
+                'Enrich recorded tracks',
+                'Tags, genre, lyrics, covers, ReplayGain'
+              )
+            )
+            .child(
+              h_flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                  new Button('pwr-enrich-force')
+                    .cursor_pointer()
+                    .ghost()
+                    .size('small')
+                    .label('Overwrite')
+                    .tooltip('Replace existing tags, covers and ReplayGain')
+                    .disabled(isEnriching)
+                    .on_click((_e, cx) =>
+                      this.run('enrichLibrary', { mode: 'force' }, cx)
+                    )
+                )
+                .child(
+                  new Button('pwr-enrich-recheck')
+                    .cursor_pointer()
+                    .ghost()
+                    .size('small')
+                    .label('Recheck')
+                    .tooltip(
+                      'Re-query missing fields for already checked tracks'
+                    )
+                    .disabled(isEnriching)
+                    .on_click((_e, cx) =>
+                      this.run('enrichLibrary', { mode: 'recheck' }, cx)
+                    )
+                )
+                .child(
+                  new Button('pwr-enrich')
+                    .cursor_pointer()
+                    .outline()
+                    .size('small')
+                    .label('Enrich')
+                    .loading(isEnriching)
+                    .on_click((_e, cx) =>
+                      this.run('enrichLibrary', { mode: 'default' }, cx)
+                    )
+                )
+            )
+        ])
+      ),
+      section(
+        theme,
+        'Advanced',
+        group(theme, [
+          row(
+            theme,
+            'Track end grace (ms)',
+            'Jump back near the end ends it; 0 = off',
+            new NumberInput(this.graceInput).w_32()
+          ),
+          row(
+            theme,
+            'Language',
+            'Skip reasons and errors',
+            new Select(
+              'pwr-language',
+              () => LANGUAGES,
+              (r) => div().child(r.label),
+              (id, cx) => this.setSetting('language', id, cx)
+            )
+              .w_32()
+              .value(get('language'))
+          )
+        ])
+      )
+    ];
   }
 
   private loopbackNode(snap: RecorderSnapshot | null): AudioNode | null {
@@ -185,7 +550,9 @@ export default class Panel extends View {
                 ? 'Recording'
                 : snap.player
                   ? `Ready · ${snap.mpris_player}`
-                  : `Waiting for ${snap.mpris_player}`;
+                  : snap.mpris_player
+                    ? `Waiting for ${snap.mpris_player}`
+                    : 'No player selected';
 
     const dotColor = isRecording
       ? RECORDING_DOT
@@ -201,11 +568,18 @@ export default class Panel extends View {
       .gap_2p5()
       .px_0p5()
       .child(
-        recordIcon(
-          isRecording ? RECORDING_DOT : theme.foreground,
-          isRecording,
-          20
-        )
+        this.page === 'settings'
+          ? headerButton('pwr-back', 'icons/chevron-left.svg', 'Back')
+              .ghost()
+              .on_click((_e, cx) => {
+                this.page = 'main';
+                cx.notify();
+              })
+          : recordIcon(
+              isRecording ? RECORDING_DOT : theme.foreground,
+              isRecording,
+              20
+            )
       )
       .child(
         v_flex()
@@ -216,7 +590,9 @@ export default class Panel extends View {
               .text_lg()
               .font_semibold()
               .truncate()
-              .child('PipeWire Recorder')
+              .child(
+                this.page === 'settings' ? 'Settings' : 'PipeWire Recorder'
+              )
           )
           .child(
             h_flex()
@@ -228,12 +604,19 @@ export default class Panel extends View {
               .child(div().truncate().child(stateLabel))
           )
       )
-      .when(snap?.daemon === 'running', (el) =>
+      .when(this.page === 'main' && snap?.daemon === 'running', (el) =>
         el.child(
           new Switch('pwr-enabled')
             .size('small')
             .checked(snap?.recording_enabled ?? false)
             .on_change((on, cx) => this.run('setEnabled', { enabled: on }, cx))
+        )
+      )
+      .when(this.page === 'main', (el) =>
+        el.child(
+          headerButton('pwr-open-settings', 'icons/settings.svg', 'Settings')
+            .outline()
+            .on_click((_e, cx) => this.openSettings(cx))
         )
       )
       .child(
@@ -293,67 +676,6 @@ export default class Panel extends View {
         theme,
         'Listening volume (Virtual Sink)',
         this.virtualSinkCard(snap, loopback, theme)
-      ),
-      section(
-        theme,
-        'Configuration',
-        group(theme, [
-          h_flex()
-            .items_center()
-            .gap_2()
-            .child(text(theme, 'Output folder', snap.output_dir))
-            .child(
-              iconButton('pwr-copy-dir', 'icons/copy.svg', 'Copy path')
-                .ghost()
-                .on_click((_e, cx) => {
-                  cx.write_to_clipboard(snap.output_dir);
-                })
-            )
-            .child(
-              new Button('pwr-pick-dir')
-                .cursor_pointer()
-                .outline()
-                .size('small')
-                .label('Choose')
-                .on_click((_e, cx) => this.run('pickOutputDir', null, cx))
-            ),
-          h_flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-              text(
-                theme,
-                'Target stream',
-                `MPRIS: ${snap.mpris_player} · PipeWire: ${snap.pipewire_target}`
-              )
-            )
-            .child(
-              div()
-                .text_xs()
-                .font_family(theme.typography.mono)
-                .text_color(theme.muted_foreground)
-                .child(snap.pw_node ? `#${snap.pw_node.serial}` : 'idle')
-            ),
-          h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-              text(
-                theme,
-                'Save notifications',
-                'Show a desktop notification when a track is saved'
-              )
-            )
-            .child(
-              new Switch('pwr-notify')
-                .size('small')
-                .checked(get('notifyOnSave'))
-                .on_change((on, cx) =>
-                  this.run('setNotifyOnSave', { enabled: on }, cx)
-                )
-            )
-        ])
       )
     ];
   }
@@ -371,10 +693,14 @@ export default class Panel extends View {
               theme,
               snap.player
                 ? 'No active track'
-                : `Waiting for ${snap.mpris_player}`,
+                : snap.mpris_player
+                  ? `Waiting for ${snap.mpris_player}`
+                  : 'No player selected',
               snap.player
                 ? `Player status: ${snap.player.status}`
-                : 'Start playback to record automatically'
+                : snap.mpris_player
+                  ? 'Start playback to record automatically'
+                  : 'Choose a player on the Streams tab'
             )
           )
       ]);
@@ -478,7 +804,7 @@ export default class Panel extends View {
             'Virtual capture sink',
             snap.virtual_sink.enabled
               ? snap.virtual_sink.routed
-                ? `Active · ${snap.mpris_player} routed at 100%`
+                ? `Active · ${snap.mpris_player || snap.pipewire_target || 'player'} routed at 100%`
                 : 'Active · waiting for player stream'
               : 'Decouple listening volume from 100% capture'
           )
@@ -658,12 +984,11 @@ export default class Panel extends View {
           : group(
               theme,
               players.map((p, idx) => {
+                const currentPlayer = snap.mpris_player.toLowerCase();
                 const selected =
-                  p.short_name.toLowerCase() ===
-                    snap.mpris_player.toLowerCase() ||
-                  p.short_name
-                    .toLowerCase()
-                    .startsWith(`${snap.mpris_player.toLowerCase()}.`);
+                  currentPlayer.length > 0 &&
+                  (p.short_name.toLowerCase() === currentPlayer ||
+                    p.short_name.toLowerCase().startsWith(`${currentPlayer}.`));
                 return h_flex()
                   .id(`pwr-mpris-${idx}`)
                   .items_center()
@@ -723,14 +1048,18 @@ export default class Panel extends View {
                       n.node_name ||
                       n.binary_name ||
                       String(n.serial);
-                    this.run(
-                      'setTarget',
-                      {
-                        mprisPlayer: snap.mpris_player,
-                        pipewireTarget: target
-                      },
-                      cx
-                    );
+                    if (snap.mpris_player) {
+                      this.run(
+                        'setTarget',
+                        {
+                          mprisPlayer: snap.mpris_player,
+                          pipewireTarget: target
+                        },
+                        cx
+                      );
+                    } else {
+                      this.setSetting('pipewireTarget', target, cx);
+                    }
                   })
                   .child(
                     text(
@@ -809,6 +1138,32 @@ function trackBadge(track: TrackState, theme: Theme): Element {
     .font_semibold()
     .text_color(theme.muted_foreground)
     .child(label);
+}
+
+function row(
+  theme: Theme,
+  title: string,
+  desc: string,
+  control: Element
+): Element {
+  return h_flex()
+    .items_center()
+    .gap_2()
+    .child(text(theme, title, desc))
+    .child(div().flex_none().child(control));
+}
+
+function numberState(
+  min: number,
+  max: number,
+  step: number,
+  value: number
+): InputState {
+  const state = InputState(undefined, String(value));
+  state.set_min(min);
+  state.set_max(max);
+  state.set_step(step);
+  return state;
 }
 
 function section(theme: Theme, title: string, content: Element): Element {

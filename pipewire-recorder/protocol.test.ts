@@ -3,6 +3,7 @@ import {
   applyEvent,
   formatClock,
   initialSnapshot,
+  isLossy,
   linearToPercent,
   parseEvent,
   percentToLinear,
@@ -32,25 +33,32 @@ check('parse ignores log line', parseEvent('INFO started daemon'), null);
 check('parse ignores unknown type', parseEvent('{"type":"bogus"}'), null);
 
 const snapLine = JSON.stringify({
+  bitrate_kbps: 192,
   capturing: true,
+  deezer_itunes: true,
   enforce_unity_volume: true,
+  enrichment_enabled: true,
   index_count: 12,
-  mpris_player: 'spotify',
-  output_dir: '/home/user/Music/Spotify',
-  pipewire_target: 'spotify',
+  language: 'de',
+  lrclib: false,
+  mpris_player: 'vlc',
+  musicbrainz: true,
+  output_dir: '/home/user/Music/Recordings',
+  output_format: 'opus',
+  pipewire_target: 'vlc',
   player: {
-    bus: 'org.mpris.MediaPlayer2.spotify',
+    bus: 'org.mpris.MediaPlayer2.vlc',
     status: 'playing',
     volume: 1
   },
   pw_node: {
-    app_name: 'Spotify',
-    binary_name: 'spotify',
+    app_name: 'VLC',
+    binary_name: 'vlc',
     id: 77,
     is_unity: true,
-    media_name: 'Spotify',
+    media_name: 'VLC',
     mute: false,
-    node_name: 'spotify',
+    node_name: 'vlc',
     serial: 188,
     volume: 1
   },
@@ -63,8 +71,9 @@ const snapLine = JSON.stringify({
     reason: null,
     status: 'recording',
     title: 'Digital Love',
-    track_id: '/com/spotify/track/abc'
+    track_id: '/org/mpris/MediaPlayer2/Track/abc'
   },
+  track_end_grace_ms: 5000,
   type: 'snapshot',
   virtual_sink: {
     active: true,
@@ -86,6 +95,28 @@ if (parsed) {
 check('daemon running', snap.daemon, 'running');
 check('index count', snap.index_count, 12);
 check('track title', snap.track?.title, 'Digital Love');
+check('output format', snap.output_format, 'opus');
+check('bitrate', snap.bitrate_kbps, 192);
+check('enrichment', snap.enrichment_enabled, true);
+check('fallback', snap.deezer_itunes, true);
+check('lrclib', snap.lrclib, false);
+check('track end grace', snap.track_end_grace_ms, 5000);
+check('language', snap.language, 'de');
+check('opus is lossy', isLossy('opus'), true);
+check('wav is lossless', isLossy('wav'), false);
+
+const noPlayerWidget = widgetSummary({
+  ...snap,
+  mpris_player: '',
+  player: null,
+  track: null
+});
+check('widget no player state', noPlayerWidget.state, 'ready');
+check(
+  'widget no player tooltip',
+  noPlayerWidget.tooltip,
+  'PipeWire Recorder · No player selected'
+);
 
 const recWidget = widgetSummary(snap);
 check('widget recording state', recWidget.state, 'recording');

@@ -62,3 +62,8 @@ export function message(): string | null {
   const value = getState('msg');
   return typeof value === 'string' ? value : null;
 }
+
+/** State `enriching`, true while `pipewire-recorder enrich` runs */
+export function enriching(): boolean {
+  return getState('enriching') === true;
+}

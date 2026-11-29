@@ -2,8 +2,8 @@
 id = "pipewire-recorder"
 name = "PipeWire Recorder"
 api = 2
-version = "0.1.0"
-description = "Automatic lossless PipeWire audio stream recorder with MPRIS metadata, cover art, and virtual capture sink"
+version = "0.2.0"
+description = "Automatic PipeWire audio stream recorder (FLAC, MP3, Opus, …) with MPRIS metadata, cover art, enrichment, and virtual capture sink"
 
 # spawns `pipewire-recorder run --ipc` while enabled; stops cleanly when disabled
 service = "service.ts"
@@ -30,26 +30,26 @@ default = true
 [[settings]]
 key = "outputDir"
 label = "Output folder"
-description = "Directory where recorded FLAC tracks are saved."
+description = "Directory where recorded tracks are saved."
 type = "text"
-default = "~/Music/Spotify"
-placeholder = "~/Music/Spotify"
+default = "~/Music/Recordings"
+placeholder = "~/Music/Recordings"
 
 [[settings]]
 key = "mprisPlayer"
 label = "MPRIS player"
-description = "Target MPRIS2 player name on the session D-Bus (e.g. spotify, firefox, vlc)."
+description = "Target MPRIS2 player name on the session D-Bus (e.g. firefox, vlc, amberol)."
 type = "text"
-default = "spotify"
-placeholder = "spotify"
+default = ""
+placeholder = "vlc"
 
 [[settings]]
 key = "pipewireTarget"
 label = "PipeWire stream target"
 description = "PipeWire Stream/Output/Audio matcher (app name, binary, node name, or serial)."
 type = "text"
-default = "spotify"
-placeholder = "spotify"
+default = ""
+placeholder = "vlc"
 
 [[settings]]
 key = "virtualSink"
@@ -66,9 +66,94 @@ type = "toggle"
 default = true
 
 [[settings]]
+key = "outputFormat"
+label = "Output format"
+description = "Audio format for new recordings. Lossy formats need ffmpeg."
+type = "select"
+default = "flac"
+options = [
+  { value = "flac", label = "FLAC (lossless)" },
+  { value = "wav", label = "WAV (lossless)" },
+  { value = "mp3", label = "MP3" },
+  { value = "opus", label = "Opus" },
+  { value = "ogg", label = "Ogg Vorbis" },
+  { value = "m4a", label = "M4A (AAC)" }
+]
+
+[[settings]]
+key = "bitrateKbps"
+label = "Bitrate (kbps)"
+description = "Target bitrate for lossy formats, clamped to the codec's limits."
+type = "number"
+default = 320
+min = 32
+max = 1024
+step = 32
+
+[[settings]]
+key = "enrichment"
+label = "Online metadata enrichment"
+description = "Look up missing release date, genre, ISRC, track totals, lyrics and cover art for each saved track."
+type = "toggle"
+default = false
+
+[[settings]]
+key = "enrichMusicbrainz"
+label = "MusicBrainz"
+description = "Tags, genre and cover art from MusicBrainz and the Cover Art Archive."
+type = "toggle"
+default = true
+
+[[settings]]
+key = "enrichLyrics"
+label = "LRCLIB lyrics"
+description = "Synced and plain lyrics from LRCLIB."
+type = "toggle"
+default = true
+
+[[settings]]
+key = "enrichFallback"
+label = "Deezer/iTunes fallback"
+description = "Ask Deezer, then iTunes, when date, genre, ISRC, BPM, track totals or cover art are still missing."
+type = "toggle"
+default = false
+
+[[settings]]
+key = "enrichRecheckDays"
+label = "Recheck interval (days)"
+description = "Re-query previously checked tracks after this many days (0 = never expire automatically)."
+type = "number"
+default = 30
+min = 0
+max = 365
+step = 1
+
+[[settings]]
+key = "trackEndGraceMs"
+label = "Track end grace (ms)"
+description = "How close to the end of a track a jump back counts as the track ending (0 = off)."
+type = "number"
+default = 3000
+min = 0
+max = 30000
+step = 500
+
+[[settings]]
+key = "language"
+label = "Language"
+description = "Language of skip reasons and errors."
+type = "select"
+default = "auto"
+options = [
+  { value = "auto", label = "System" },
+  { value = "en", label = "English" },
+  { value = "de", label = "Deutsch" }
+]
+
+[[settings]]
 key = "notifyOnSave"
 label = "Notify on saved track"
-description = "Show a desktop notification whenever a complete FLAC track is saved."
+description = "Show a desktop notification whenever a complete track is saved."
 type = "toggle"
 default = false
 
@@ -89,6 +174,9 @@ process = { env = [
   "DBUS_SESSION_BUS_ADDRESS",
   "XDG_CONFIG_HOME",
   "XDG_DATA_HOME",
-  "RUST_LOG"
+  "RUST_LOG",
+  "LANG",
+  "LC_ALL",
+  "LC_MESSAGES"
 ] }
 clipboard = { write = true }

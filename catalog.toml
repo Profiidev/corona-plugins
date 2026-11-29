@@ -58,8 +58,8 @@ tags = ["zed", "launcher"]
 [[plugin]]
 id = "pipewire-recorder"
 name = "PipeWire Recorder"
-version = "0.1.0"
+version = "0.2.0"
 api = 2
-description = "Automatic lossless PipeWire audio stream recorder with MPRIS metadata, cover art, and virtual capture sink"
+description = "Automatic PipeWire audio stream recorder (FLAC, MP3, Opus, …) with MPRIS metadata, cover art, enrichment, and virtual capture sink"
 readme = "README.md"
 tags = ["audio", "pipewire", "recorder", "music"]
