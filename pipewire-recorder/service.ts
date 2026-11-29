@@ -9,7 +9,8 @@ import {
 import { notify } from 'corona/notifications';
 import { pickFiles } from 'corona/desktop';
 import { closePanel, openPanel } from 'corona/surface';
-import { type Settings, get, onChange, set } from 'corona/settings';
+import { type Settings, all, get, onChange, set } from 'corona/settings';
+import path from 'path';
 import process, { type ChildProcess } from 'process';
 import type { Context } from 'corona/kit';
 import {
@@ -23,28 +24,8 @@ import { isObject } from './state.ts';
 
 type Args = Record<string, Value>;
 
-const SETTING_KEYS: readonly (keyof Settings)[] = [
-  'autoStart',
-  'outputDir',
-  'outputFormat',
-  'bitrateKbps',
-  'mprisPlayer',
-  'pipewireTarget',
-  'virtualSink',
-  'enforceUnityVolume',
-  'enrichment',
-  'enrichMusicbrainz',
-  'enrichLyrics',
-  'enrichFallback',
-  'enrichRecheckDays',
-  'trackEndGraceMs',
-  'language',
-  'notifyOnSave',
-  'hideWhenIdle'
-];
-
 function isSettingKey(key: Value): key is keyof Settings {
-  return SETTING_KEYS.some((k) => k === key);
+  return typeof key === 'string' && Object.hasOwn(all(), key);
 }
 
 /** A value of the current value's type; select options are checked by `set` */
@@ -111,7 +92,6 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       return null;
     }
     set('outputDir', dir);
-    await applySettingChange('outputDir', dir);
     return `Output folder: ${dir}`;
   },
   refreshStreams: async () => {
@@ -127,7 +107,7 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     await sendCommand({ cmd: 'set_enabled', enabled: on });
     return on ? 'Recording resumed' : 'Recording paused';
   },
-  /** Changes a manifest setting from the panel and applies it to the running recorder. */
+  /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
   setSetting: async ({ key, value }) => {
     if (!isSettingKey(key)) {
       throw new Error(`unknown setting ${String(key)}`);
@@ -140,7 +120,6 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     }
     // `set` refuses a select value that is not one of its options
     set(key, value);
-    await applySettingChange(key, value);
     return null;
   },
   setTarget: async ({ mprisPlayer, pipewireTarget }) => {
@@ -506,7 +485,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
         void notify({
           body: `${entry.artist} – ${entry.title} (${formatClock(entry.duration_ms)})`,
           icon: 'media-record',
-          summary: `Track saved (${fileExtension(entry.file_path)})`
+          summary: `Track saved (${path.extname(entry.file_path).slice(1).toUpperCase() || 'audio'})`
         });
       }
       break;
@@ -528,13 +507,6 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   }
 }
 
-function fileExtension(path: string): string {
-  const dot = path.lastIndexOf('.');
-  return dot > path.lastIndexOf('/')
-    ? path.slice(dot + 1).toUpperCase()
-    : 'audio';
-}
-
 /** Runs `pipewire-recorder enrich` over the recorded FLAC files, streaming progress into `msg`. */
 function startEnrich(mode: EnrichMode): void {
   const args = [...globalArgs(), 'enrich'];
@@ -550,6 +522,7 @@ function startEnrich(mode: EnrichMode): void {
   void (async () => {
     let summary: string | null = null;
     let lastErr: string | null = null;
+    let lastStderr: string | null = null;
     try {
       const errLoop = (async () => {
         for (
@@ -558,6 +531,9 @@ function startEnrich(mode: EnrichMode): void {
           line = await proc.readErrLine()
         ) {
           const clean = line.trim();
+          if (clean) {
+            lastStderr = clean;
+          }
           // Only per-file FAIL lines and the final error, not log lines
           if (/^\[\d+\/\d+\]/.test(clean) || clean.startsWith('Error')) {
             lastErr = clean;
@@ -584,11 +560,15 @@ function startEnrich(mode: EnrichMode): void {
       }
       await errLoop;
       const status = await proc.wait();
+      const exitDetail =
+        status.code !== null
+          ? `enrich exited with code ${status.code}`
+          : `enrich terminated by signal ${status.signal}`;
       setState(
         'msg',
         status.code === 0
           ? (summary ?? 'Enrichment finished')
-          : `✗ ${summary ?? lastErr ?? `enrich exited with code ${status.code}`}`
+          : `✗ ${summary ?? lastErr ?? lastStderr ?? exitDetail}`
       );
     } catch (error) {
       setState('msg', `✗ ${message(error)}`);

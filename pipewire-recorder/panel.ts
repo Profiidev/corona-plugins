@@ -243,7 +243,8 @@ export default class Panel extends View {
     max: number
   ): void {
     const commit = (_e: unknown, cx: Context): void => {
-      const parsed = Number(input.value().trim());
+      const raw = input.value().trim();
+      const parsed = raw ? Number(raw) : Number.NaN;
       if (!Number.isFinite(parsed)) {
         input.set_value(String(get(key)));
         return;
@@ -280,9 +281,9 @@ export default class Panel extends View {
   }
 
   private settingsPage(snap: RecorderSnapshot | null, theme: Theme): Element[] {
-    const outputDir = snap?.output_dir ?? get('outputDir');
-    const format = get('outputFormat');
     const running = snap?.daemon === 'running';
+    const outputDir = running ? snap.output_dir : get('outputDir');
+    const format = get('outputFormat');
     const bitrateDesc = !isLossy(format)
       ? 'Ignored for lossless formats'
       : running && snap.bitrate_kbps !== get('bitrateKbps')
@@ -803,7 +804,7 @@ export default class Panel extends View {
             'Virtual capture sink',
             snap.virtual_sink.enabled
               ? snap.virtual_sink.routed
-                ? `Active · ${snap.mpris_player} routed at 100%`
+                ? `Active · ${snap.mpris_player || snap.pipewire_target || 'player'} routed at 100%`
                 : 'Active · waiting for player stream'
               : 'Decouple listening volume from 100% capture'
           )
