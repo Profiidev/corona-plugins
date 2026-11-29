@@ -36,6 +36,7 @@ const SETTING_KEYS: readonly (keyof Settings)[] = [
   'enrichMusicbrainz',
   'enrichLyrics',
   'enrichFallback',
+  'enrichRecheckDays',
   'trackEndGraceMs',
   'language',
   'notifyOnSave',
@@ -73,12 +74,21 @@ function publish(next: RecorderSnapshot): void {
   setState('recorder', current);
 }
 
+type EnrichMode = 'default' | 'recheck' | 'force';
+
+function parseEnrichMode(mode: Value): EnrichMode {
+  if (mode === 'recheck' || mode === 'force') {
+    return mode;
+  }
+  return 'default';
+}
+
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
-  enrichLibrary: async ({ force }) => {
+  enrichLibrary: async ({ mode }) => {
     if (enrichChild) {
       throw new Error('Enrichment is already running');
     }
-    startEnrich(force === true);
+    startEnrich(parseEnrichMode(mode));
     return 'Enriching recorded tracks…';
   },
   getRecent: async ({ limit }) => {
@@ -251,6 +261,10 @@ function globalArgs(): string[] {
   args.push(`--musicbrainz=${get('enrichMusicbrainz') ? 'true' : 'false'}`);
   args.push(`--lrclib=${get('enrichLyrics') ? 'true' : 'false'}`);
   args.push(`--deezer-itunes=${get('enrichFallback') ? 'true' : 'false'}`);
+  args.push(
+    '--recheck-after-days',
+    String(Math.max(0, Math.round(get('enrichRecheckDays'))))
+  );
   args.push('--output-format', get('outputFormat'));
   args.push(
     '--track-end-grace-ms',
@@ -522,9 +536,11 @@ function fileExtension(path: string): string {
 }
 
 /** Runs `pipewire-recorder enrich` over the recorded FLAC files, streaming progress into `msg`. */
-function startEnrich(force: boolean): void {
+function startEnrich(mode: EnrichMode): void {
   const args = [...globalArgs(), 'enrich'];
-  if (force) {
+  if (mode === 'recheck') {
+    args.push('--recheck');
+  } else if (mode === 'force') {
     args.push('--force');
   }
   const proc = process.spawn('pipewire-recorder', args);

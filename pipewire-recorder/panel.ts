@@ -78,6 +78,7 @@ export default class Panel extends View {
   declare private playerInput: InputState;
   declare private targetInput: InputState;
   declare private bitrateInput: InputState;
+  declare private recheckDaysInput: InputState;
   declare private graceInput: InputState;
   declare private busy: Set<string>;
   declare private volume: SliderState;
@@ -104,8 +105,10 @@ export default class Panel extends View {
     }
 
     this.bitrateInput = numberState(32, 1024, 32, get('bitrateKbps'));
+    this.recheckDaysInput = numberState(0, 365, 1, get('enrichRecheckDays'));
     this.graceInput = numberState(0, 30_000, 500, get('trackEndGraceMs'));
     this.commitNumber(this.bitrateInput, 'bitrateKbps', 32, 1024);
+    this.commitNumber(this.recheckDaysInput, 'enrichRecheckDays', 0, 365);
     this.commitNumber(this.graceInput, 'trackEndGraceMs', 0, 30_000);
 
     this.volume = SliderState.new({ max: 100, min: 0, value: 100 });
@@ -227,6 +230,7 @@ export default class Panel extends View {
     this.playerInput.set_value(get('mprisPlayer'));
     this.targetInput.set_value(get('pipewireTarget'));
     this.bitrateInput.set_value(String(get('bitrateKbps')));
+    this.recheckDaysInput.set_value(String(get('enrichRecheckDays')));
     this.graceInput.set_value(String(get('trackEndGraceMs')));
     this.page = 'settings';
     cx.notify();
@@ -234,7 +238,7 @@ export default class Panel extends View {
 
   private commitNumber(
     input: InputState,
-    key: 'bitrateKbps' | 'trackEndGraceMs',
+    key: 'bitrateKbps' | 'enrichRecheckDays' | 'trackEndGraceMs',
     min: number,
     max: number
   ): void {
@@ -423,8 +427,13 @@ export default class Panel extends View {
             'Deezer/iTunes fallback',
             'Fills genre, date, ISRC and covers MusicBrainz missed'
           ),
-          h_flex()
-            .items_center()
+          row(
+            theme,
+            'Recheck interval (days)',
+            'Re-query checked tracks after N days; 0 = off',
+            new NumberInput(this.recheckDaysInput).w_32()
+          ),
+          v_flex()
             .gap_2()
             .child(
               text(
@@ -434,26 +443,46 @@ export default class Panel extends View {
               )
             )
             .child(
-              new Button('pwr-enrich-force')
-                .cursor_pointer()
-                .ghost()
-                .size('small')
-                .label('Overwrite')
-                .tooltip('Replace existing tags, covers and ReplayGain')
-                .disabled(isEnriching)
-                .on_click((_e, cx) =>
-                  this.run('enrichLibrary', { force: true }, cx)
+              h_flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                  new Button('pwr-enrich-force')
+                    .cursor_pointer()
+                    .ghost()
+                    .size('small')
+                    .label('Overwrite')
+                    .tooltip('Replace existing tags, covers and ReplayGain')
+                    .disabled(isEnriching)
+                    .on_click((_e, cx) =>
+                      this.run('enrichLibrary', { mode: 'force' }, cx)
+                    )
                 )
-            )
-            .child(
-              new Button('pwr-enrich')
-                .cursor_pointer()
-                .outline()
-                .size('small')
-                .label('Enrich')
-                .loading(isEnriching)
-                .on_click((_e, cx) =>
-                  this.run('enrichLibrary', { force: false }, cx)
+                .child(
+                  new Button('pwr-enrich-recheck')
+                    .cursor_pointer()
+                    .ghost()
+                    .size('small')
+                    .label('Recheck')
+                    .tooltip(
+                      'Re-query missing fields for already checked tracks'
+                    )
+                    .disabled(isEnriching)
+                    .on_click((_e, cx) =>
+                      this.run('enrichLibrary', { mode: 'recheck' }, cx)
+                    )
+                )
+                .child(
+                  new Button('pwr-enrich')
+                    .cursor_pointer()
+                    .outline()
+                    .size('small')
+                    .label('Enrich')
+                    .loading(isEnriching)
+                    .on_click((_e, cx) =>
+                      this.run('enrichLibrary', { mode: 'default' }, cx)
+                    )
                 )
             )
         ])

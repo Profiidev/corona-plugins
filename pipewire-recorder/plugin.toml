@@ -119,6 +119,16 @@ type = "toggle"
 default = false
 
 [[settings]]
+key = "enrichRecheckDays"
+label = "Recheck interval (days)"
+description = "Re-query previously checked tracks after this many days (0 = never expire automatically)."
+type = "number"
+default = 30
+min = 0
+max = 365
+step = 1
+
+[[settings]]
 key = "trackEndGraceMs"
 label = "Track end grace (ms)"
 description = "How close to the end of a track a jump back counts as the track ending (0 = off)."
