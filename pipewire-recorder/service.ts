@@ -130,17 +130,11 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     }
     set('mprisPlayer', player);
     set('pipewireTarget', target);
-    await sendCommand({
-      cmd: 'set_target',
-      mpris_player: player,
-      pipewire_target: target
-    });
     return `Target: ${player} / ${target}`;
   },
   setVirtualSink: async ({ enabled }) => {
     const on = enabled === true;
     set('virtualSink', on);
-    await sendCommand({ cmd: 'set_virtual_sink', enabled: on });
     return on
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
@@ -228,12 +222,8 @@ function globalArgs(): string[] {
   if (outputDir) {
     args.push('--output-dir', outputDir);
   }
-  if (mprisPlayer) {
-    args.push('--player', mprisPlayer);
-  }
-  if (pipewireTarget) {
-    args.push('--pipewire-target', pipewireTarget);
-  }
+  args.push('--player', mprisPlayer);
+  args.push('--pipewire-target', pipewireTarget);
   args.push(`--virtual-sink=${virtualSink ? 'true' : 'false'}`);
   args.push(`--enforce-unity-volume=${enforceUnity ? 'true' : 'false'}`);
   args.push(`--enrichment=${get('enrichment') ? 'true' : 'false'}`);
