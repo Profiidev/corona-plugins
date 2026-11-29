@@ -32,24 +32,24 @@ key = "outputDir"
 label = "Output folder"
 description = "Directory where recorded tracks are saved."
 type = "text"
-default = "~/Music/Spotify"
-placeholder = "~/Music/Spotify"
+default = "~/Music/Recordings"
+placeholder = "~/Music/Recordings"
 
 [[settings]]
 key = "mprisPlayer"
 label = "MPRIS player"
-description = "Target MPRIS2 player name on the session D-Bus (e.g. spotify, firefox, vlc)."
+description = "Target MPRIS2 player name on the session D-Bus (e.g. firefox, vlc, amberol)."
 type = "text"
-default = "spotify"
-placeholder = "spotify"
+default = ""
+placeholder = "vlc"
 
 [[settings]]
 key = "pipewireTarget"
 label = "PipeWire stream target"
 description = "PipeWire Stream/Output/Audio matcher (app name, binary, node name, or serial)."
 type = "text"
-default = "spotify"
-placeholder = "spotify"
+default = ""
+placeholder = "vlc"
 
 [[settings]]
 key = "virtualSink"

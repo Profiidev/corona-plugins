@@ -89,18 +89,14 @@ export default class Panel extends View {
     this.busy = new Set();
     this.dragging = false;
 
-    this.playerInput = InputState('spotify', get('mprisPlayer'));
-    this.targetInput = InputState('spotify', get('pipewireTarget'));
+    this.playerInput = InputState('vlc', get('mprisPlayer'));
+    this.targetInput = InputState('vlc', get('pipewireTarget'));
     const commitTarget = (_e: unknown, cx: Context): void => {
       // Saved as settings, so a change sticks while the recorder is offline too
       const mprisPlayer = this.playerInput.value().trim();
       const pipewireTarget = this.targetInput.value().trim();
-      if (mprisPlayer) {
-        this.setSetting('mprisPlayer', mprisPlayer, cx);
-      }
-      if (pipewireTarget) {
-        this.setSetting('pipewireTarget', pipewireTarget, cx);
-      }
+      this.setSetting('mprisPlayer', mprisPlayer, cx);
+      this.setSetting('pipewireTarget', pipewireTarget, cx);
     };
     for (const input of [this.playerInput, this.targetInput]) {
       input.on('submit', commitTarget);
@@ -366,7 +362,7 @@ export default class Panel extends View {
           row(
             theme,
             'MPRIS player',
-            'D-Bus player name, e.g. spotify',
+            'D-Bus player name, e.g. firefox, vlc',
             new Input(this.playerInput).w_40()
           ),
           row(
@@ -524,7 +520,9 @@ export default class Panel extends View {
                 ? 'Recording'
                 : snap.player
                   ? `Ready · ${snap.mpris_player}`
-                  : `Waiting for ${snap.mpris_player}`;
+                  : snap.mpris_player
+                    ? `Waiting for ${snap.mpris_player}`
+                    : 'No player selected';
 
     const dotColor = isRecording
       ? RECORDING_DOT
@@ -665,10 +663,14 @@ export default class Panel extends View {
               theme,
               snap.player
                 ? 'No active track'
-                : `Waiting for ${snap.mpris_player}`,
+                : snap.mpris_player
+                  ? `Waiting for ${snap.mpris_player}`
+                  : 'No player selected',
               snap.player
                 ? `Player status: ${snap.player.status}`
-                : 'Start playback to record automatically'
+                : snap.mpris_player
+                  ? 'Start playback to record automatically'
+                  : 'Choose a player on the Streams tab'
             )
           )
       ]);
@@ -952,12 +954,11 @@ export default class Panel extends View {
           : group(
               theme,
               players.map((p, idx) => {
+                const currentPlayer = snap.mpris_player.toLowerCase();
                 const selected =
-                  p.short_name.toLowerCase() ===
-                    snap.mpris_player.toLowerCase() ||
-                  p.short_name
-                    .toLowerCase()
-                    .startsWith(`${snap.mpris_player.toLowerCase()}.`);
+                  currentPlayer.length > 0 &&
+                  (p.short_name.toLowerCase() === currentPlayer ||
+                    p.short_name.toLowerCase().startsWith(`${currentPlayer}.`));
                 return h_flex()
                   .id(`pwr-mpris-${idx}`)
                   .items_center()
@@ -1017,14 +1018,18 @@ export default class Panel extends View {
                       n.node_name ||
                       n.binary_name ||
                       String(n.serial);
-                    this.run(
-                      'setTarget',
-                      {
-                        mprisPlayer: snap.mpris_player,
-                        pipewireTarget: target
-                      },
-                      cx
-                    );
+                    if (snap.mpris_player) {
+                      this.run(
+                        'setTarget',
+                        {
+                          mprisPlayer: snap.mpris_player,
+                          pipewireTarget: target
+                        },
+                        cx
+                      );
+                    } else {
+                      this.setSetting('pipewireTarget', target, cx);
+                    }
                   })
                   .child(
                     text(

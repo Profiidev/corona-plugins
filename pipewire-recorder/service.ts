@@ -101,7 +101,7 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       return null;
     }
     set('outputDir', dir);
-    triggerRestart();
+    await applySettingChange('outputDir', dir);
     return `Output folder: ${dir}`;
   },
   refreshStreams: async () => {
@@ -188,18 +188,21 @@ export default async function main(cx: Context): Promise<void> {
 }
 
 function readInitialSnapshot(): RecorderSnapshot {
+  const language = get('language');
   return initialSnapshot({
     bitrate_kbps: get('bitrateKbps'),
     deezer_itunes: get('enrichFallback'),
     enforce_unity_volume: get('enforceUnityVolume'),
     enrichment_enabled: get('enrichment'),
+    language: language === 'auto' ? 'en' : language,
     lrclib: get('enrichLyrics'),
-    mpris_player: get('mprisPlayer') || 'spotify',
+    mpris_player: get('mprisPlayer').trim(),
     musicbrainz: get('enrichMusicbrainz'),
-    output_dir: get('outputDir') || '~/Music/Spotify',
+    output_dir: get('outputDir') || '~/Music/Recordings',
     output_format: get('outputFormat'),
-    pipewire_target: get('pipewireTarget') || 'spotify',
+    pipewire_target: get('pipewireTarget').trim(),
     recording_enabled: get('autoStart'),
+    track_end_grace_ms: Math.max(0, Math.round(get('trackEndGraceMs'))),
     virtual_sink: get('virtualSink')
   });
 }
@@ -253,9 +256,7 @@ function globalArgs(): string[] {
     '--track-end-grace-ms',
     String(Math.max(0, Math.round(get('trackEndGraceMs'))))
   );
-  if (language !== 'auto') {
-    args.push('--language', language);
-  }
+  args.push('--language', language === 'auto' ? '' : language);
   return args;
 }
 
@@ -334,19 +335,32 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
       }
       case 'mprisPlayer':
       case 'pipewireTarget': {
-        const player = get('mprisPlayer').trim() || 'spotify';
-        const target = get('pipewireTarget').trim() || 'spotify';
         await sendCommand({
           cmd: 'set_target',
-          mpris_player: player,
-          pipewire_target: target
+          mpris_player: get('mprisPlayer').trim(),
+          pipewire_target: get('pipewireTarget').trim()
         });
         break;
       }
-      case 'outputDir':
-      case 'trackEndGraceMs':
+      case 'outputDir': {
+        const dir = String(value).trim();
+        if (dir) {
+          await sendCommand({ cmd: 'set_output_dir', output_dir: dir });
+        }
+        break;
+      }
+      case 'trackEndGraceMs': {
+        await sendCommand({
+          cmd: 'set_track_end_grace',
+          track_end_grace_ms: Math.max(0, Math.round(Number(value)))
+        });
+        break;
+      }
       case 'language': {
-        triggerRestart();
+        await sendCommand({
+          cmd: 'set_language',
+          language: value === 'auto' ? null : String(value)
+        });
         break;
       }
       default: {

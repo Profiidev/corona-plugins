@@ -76,6 +76,8 @@ export type RecorderSnapshot = {
   mpris_player: string;
   pipewire_target: string;
   enforce_unity_volume: boolean;
+  track_end_grace_ms: number;
+  language: string;
   enrichment_enabled: boolean;
   musicbrainz: boolean;
   lrclib: boolean;
@@ -129,6 +131,8 @@ export function initialSnapshot(defaults?: {
   pipewire_target?: string;
   virtual_sink?: boolean;
   enforce_unity_volume?: boolean;
+  track_end_grace_ms?: number;
+  language?: string;
   recording_enabled?: boolean;
   output_format?: OutputFormat;
   bitrate_kbps?: number;
@@ -146,16 +150,18 @@ export function initialSnapshot(defaults?: {
     enrichment_enabled: defaults?.enrichment_enabled ?? false,
     error: null,
     index_count: 0,
+    language: defaults?.language ?? 'en',
     lrclib: defaults?.lrclib ?? true,
-    mpris_player: defaults?.mpris_player ?? 'spotify',
+    mpris_player: defaults?.mpris_player ?? '',
     musicbrainz: defaults?.musicbrainz ?? true,
-    output_dir: defaults?.output_dir ?? '~/Music/Spotify',
+    output_dir: defaults?.output_dir ?? '~/Music/Recordings',
     output_format: defaults?.output_format ?? 'flac',
-    pipewire_target: defaults?.pipewire_target ?? 'spotify',
+    pipewire_target: defaults?.pipewire_target ?? '',
     player: null,
     pw_node: null,
     recording_enabled: defaults?.recording_enabled ?? true,
     track: null,
+    track_end_grace_ms: defaults?.track_end_grace_ms ?? 3000,
     virtual_sink: {
       active: false,
       enabled: defaults?.virtual_sink ?? false,
@@ -214,6 +220,7 @@ export function applyEvent(
         enrichment_enabled: event.enrichment_enabled,
         error: null,
         index_count: event.index_count,
+        language: event.language,
         lrclib: event.lrclib,
         mpris_player: event.mpris_player,
         musicbrainz: event.musicbrainz,
@@ -224,6 +231,7 @@ export function applyEvent(
         pw_node: event.pw_node,
         recording_enabled: event.recording_enabled,
         track: event.track,
+        track_end_grace_ms: event.track_end_grace_ms,
         virtual_sink: event.virtual_sink
       };
     }
@@ -320,6 +328,12 @@ export function widgetSummary(snap: RecorderSnapshot | null): {
     return {
       state: 'ready',
       tooltip: `PipeWire Recorder · Ready (${snap.mpris_player} ${snap.player.status})`
+    };
+  }
+  if (!snap.mpris_player) {
+    return {
+      state: 'ready',
+      tooltip: 'PipeWire Recorder · No player selected'
     };
   }
   return {
