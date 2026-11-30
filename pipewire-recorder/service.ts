@@ -157,8 +157,9 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     return next ? 'Recording resumed' : 'Recording paused';
   },
   toggleManualRecording: async () => {
+    const wasManual = current.manual_recording;
     await sendCommand({ cmd: 'toggle_manual_recording' });
-    return current.manual_recording
+    return wasManual
       ? 'Stopping manual recording…'
       : 'Manual recording started';
   },

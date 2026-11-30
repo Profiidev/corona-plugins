@@ -693,21 +693,6 @@ export default class Panel extends View {
     const { track } = snap;
     const isManual = snap.manual_recording || track?.manual === true;
 
-    const manualStartRow = h_flex()
-      .items_center()
-      .justify_end()
-      .gap_2()
-      .child(
-        new Button('pwr-manual-start')
-          .cursor_pointer()
-          .outline()
-          .size('small')
-          .label('Record manually')
-          .disabled(!snap.pipewire_target)
-          .loading(this.busy.has('startManualRecording'))
-          .on_click((_e, cx) => this.run('startManualRecording', null, cx))
-      );
-
     if (isManual) {
       const manualTrack: TrackState = track ?? {
         album: 'Manual Recordings',
@@ -723,36 +708,7 @@ export default class Panel extends View {
       return group(theme, [
         v_flex()
           .gap_2()
-          .child(
-            h_flex()
-              .items_center()
-              .gap_2p5()
-              .child(tile(theme, 'icons/disc-3.svg'))
-              .child(
-                v_flex()
-                  .flex_1()
-                  .min_w_0()
-                  .child(
-                    div()
-                      .text_sm()
-                      .font_medium()
-                      .truncate()
-                      .child(manualTrack.title || 'Manual recording')
-                  )
-                  .child(
-                    div()
-                      .text_xs()
-                      .truncate()
-                      .text_color(theme.muted_foreground)
-                      .child(
-                        manualTrack.album
-                          ? `${manualTrack.artist} · ${manualTrack.album}`
-                          : manualTrack.artist
-                      )
-                  )
-              )
-              .child(trackBadge(manualTrack, theme))
-          )
+          .child(trackHeader(manualTrack, 'Manual recording', theme))
           .child(
             h_flex()
               .items_center()
@@ -796,6 +752,21 @@ export default class Panel extends View {
       ]);
     }
 
+    const manualStartRow = h_flex()
+      .items_center()
+      .justify_end()
+      .gap_2()
+      .child(
+        new Button('pwr-manual-start')
+          .cursor_pointer()
+          .outline()
+          .size('small')
+          .label('Record manually')
+          .disabled(!snap.pipewire_target)
+          .loading(this.busy.has('startManualRecording'))
+          .on_click((_e, cx) => this.run('startManualRecording', null, cx))
+      );
+
     if (!track) {
       return group(theme, [
         h_flex()
@@ -836,36 +807,7 @@ export default class Panel extends View {
     const rows: Element[] = [
       v_flex()
         .gap_2()
-        .child(
-          h_flex()
-            .items_center()
-            .gap_2p5()
-            .child(tile(theme, 'icons/disc-3.svg'))
-            .child(
-              v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(
-                  div()
-                    .text_sm()
-                    .font_medium()
-                    .truncate()
-                    .child(track.title || 'Unknown title')
-                )
-                .child(
-                  div()
-                    .text_xs()
-                    .truncate()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                      track.album
-                        ? `${track.artist} · ${track.album}`
-                        : track.artist
-                    )
-                )
-            )
-            .child(trackBadge(track, theme))
-        )
+        .child(trackHeader(track, 'Unknown title', theme))
         .child(
           v_flex()
             .gap_1()
@@ -1305,8 +1247,27 @@ function mprisMatchesNode(mprisPlayer: string, node: NodeState): boolean {
   });
 }
 
+function trackHeader(
+  track: TrackState,
+  fallbackTitle: string,
+  theme: Theme
+): Element {
+  return h_flex()
+    .items_center()
+    .gap_2p5()
+    .child(tile(theme, 'icons/disc-3.svg'))
+    .child(
+      text(
+        theme,
+        track.title || fallbackTitle,
+        track.album ? `${track.artist} · ${track.album}` : track.artist
+      )
+    )
+    .child(trackBadge(track, theme));
+}
+
 function trackBadge(track: TrackState, theme: Theme): Element {
-  if (track.manual) {
+  if (track.manual || track.status === 'recording') {
     return div()
       .flex_none()
       .px_1p5()
@@ -1316,19 +1277,7 @@ function trackBadge(track: TrackState, theme: Theme): Element {
       .text_xs()
       .font_semibold()
       .text_color(RECORDING_DOT)
-      .child('MANUAL');
-  }
-  if (track.status === 'recording') {
-    return div()
-      .flex_none()
-      .px_1p5()
-      .py_0p5()
-      .rounded_md()
-      .bg(tintedBg(RECORDING_DOT, 0.18))
-      .text_xs()
-      .font_semibold()
-      .text_color(RECORDING_DOT)
-      .child('REC');
+      .child(track.manual ? 'MANUAL' : 'REC');
   }
   if (track.status === 'invalidated') {
     return div()
