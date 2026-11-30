@@ -10,7 +10,8 @@ import { RECORDING_DOT, recordIcon } from './ui.ts';
 /**
  * PipeWire Recorder bar button:
  * - Red while actively recording, normal when ready/skipped, muted when paused/offline.
- * - Left click toggles the panel; right click pauses/resumes recording.
+ * - Left click toggles the panel; right click pauses/resumes auto-recording;
+ *   middle click toggles manual recording (start / stop & save).
  */
 export default class Widget extends View {
   public render(cx: Context): Element {
@@ -42,6 +43,9 @@ export default class Widget extends View {
       })
       .on_mouse_down('right', () => {
         void call('toggle');
+      })
+      .on_mouse_down('middle', () => {
+        void call('toggleManualRecording');
       })
       .child(recordIcon(color, summary.state === 'recording'));
 
