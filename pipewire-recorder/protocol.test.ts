@@ -41,6 +41,7 @@ const snapLine = JSON.stringify({
   index_count: 12,
   language: 'de',
   lrclib: false,
+  manual_recording: false,
   mpris_player: 'vlc',
   musicbrainz: true,
   output_dir: '/home/user/Music/Recordings',
@@ -56,6 +57,7 @@ const snapLine = JSON.stringify({
     binary_name: 'vlc',
     id: 77,
     is_unity: true,
+    media_class: 'Stream/Output/Audio',
     media_name: 'VLC',
     mute: false,
     node_name: 'vlc',
@@ -68,6 +70,7 @@ const snapLine = JSON.stringify({
     artist: 'Daft Punk',
     captured_ms: 42_000,
     duration_ms: 298_000,
+    manual: false,
     reason: null,
     status: 'recording',
     title: 'Digital Love',
@@ -102,12 +105,15 @@ check('fallback', snap.deezer_itunes, true);
 check('lrclib', snap.lrclib, false);
 check('track end grace', snap.track_end_grace_ms, 5000);
 check('language', snap.language, 'de');
+check('manual recording default false', snap.manual_recording, false);
+check('pw_node media_class', snap.pw_node?.media_class, 'Stream/Output/Audio');
 check('opus is lossy', isLossy('opus'), true);
 check('wav is lossless', isLossy('wav'), false);
 
 const noPlayerWidget = widgetSummary({
   ...snap,
   mpris_player: '',
+  pipewire_target: '',
   player: null,
   track: null
 });
@@ -116,6 +122,46 @@ check(
   'widget no player tooltip',
   noPlayerWidget.tooltip,
   'PipeWire Recorder · No player selected'
+);
+
+const standaloneTargetWidget = widgetSummary({
+  ...snap,
+  mpris_player: '',
+  pipewire_target: 'alsa_input.usb-Blue_Yeti',
+  player: null,
+  track: null
+});
+check('widget standalone target state', standaloneTargetWidget.state, 'ready');
+check(
+  'widget standalone target tooltip',
+  standaloneTargetWidget.tooltip,
+  'PipeWire Recorder · Ready (alsa_input.usb-Blue_Yeti)'
+);
+
+const manualWhilePausedWidget = widgetSummary({
+  ...snap,
+  manual_recording: true,
+  recording_enabled: false,
+  track: snap.track ? { ...snap.track, manual: true } : null
+});
+check('widget manual overrides paused state', manualWhilePausedWidget.state, 'recording');
+check(
+  'widget manual overrides paused tooltip',
+  manualWhilePausedWidget.tooltip,
+  'Manual recording · Daft Punk – Digital Love (0:42) (middle-click to stop & save)'
+);
+
+const manualNoTrackWidget = widgetSummary({
+  ...snap,
+  manual_recording: true,
+  recording_enabled: false,
+  track: null
+});
+check('widget manual fallback state', manualNoTrackWidget.state, 'recording');
+check(
+  'widget manual fallback tooltip',
+  manualNoTrackWidget.tooltip,
+  'Manual recording (middle-click to stop & save)'
 );
 
 const recWidget = widgetSummary(snap);

@@ -65,6 +65,10 @@ function parseEnrichMode(mode: Value): EnrichMode {
 }
 
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
+  cancelManualRecording: async () => {
+    await sendCommand({ cmd: 'cancel_manual_recording' });
+    return 'Manual recording discarded';
+  },
   enrichLibrary: async ({ mode }) => {
     if (enrichChild) {
       throw new Error('Enrichment is already running');
@@ -125,12 +129,12 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
   setTarget: async ({ mprisPlayer, pipewireTarget }) => {
     const player = String(mprisPlayer ?? '').trim();
     const target = String(pipewireTarget ?? '').trim();
-    if (!player || !target) {
-      throw new Error('MPRIS player and PipeWire target must not be empty');
+    if (!target) {
+      throw new Error('PipeWire target must not be empty');
     }
     set('mprisPlayer', player);
     set('pipewireTarget', target);
-    return `Target: ${player} / ${target}`;
+    return player ? `Target: ${player} / ${target}` : `Target: ${target}`;
   },
   setVirtualSink: async ({ enabled }) => {
     const on = enabled === true;
@@ -139,10 +143,24 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
   },
+  startManualRecording: async () => {
+    await sendCommand({ cmd: 'start_manual_recording' });
+    return 'Manual recording started';
+  },
+  stopManualRecording: async () => {
+    await sendCommand({ cmd: 'stop_manual_recording' });
+    return 'Stopping manual recording…';
+  },
   toggle: async () => {
     const next = !current.recording_enabled;
     await sendCommand({ cmd: 'set_enabled', enabled: next });
     return next ? 'Recording resumed' : 'Recording paused';
+  },
+  toggleManualRecording: async () => {
+    await sendCommand({ cmd: 'toggle_manual_recording' });
+    return current.manual_recording
+      ? 'Stopping manual recording…'
+      : 'Manual recording started';
   },
   verifyIndex: async () => {
     await sendCommand({ cmd: 'verify_index' });
@@ -368,7 +386,8 @@ async function runSupervisor(cx: Context): Promise<void> {
       ...current,
       capturing: false,
       daemon: 'starting',
-      error: null
+      error: null,
+      manual_recording: false
     });
 
     let lastStderr: string | null = null;
@@ -421,7 +440,8 @@ async function runSupervisor(cx: Context): Promise<void> {
         ...current,
         capturing: false,
         daemon: 'error',
-        error: detail
+        error: detail,
+        manual_recording: false
       });
       setState('msg', `✗ ${detail}`);
     } catch (error) {
@@ -431,7 +451,8 @@ async function runSupervisor(cx: Context): Promise<void> {
         ...current,
         capturing: false,
         daemon: 'error',
-        error: detail
+        error: detail,
+        manual_recording: false
       });
       setState('msg', `✗ ${detail}`);
     }
