@@ -1243,7 +1243,9 @@ function mprisMatchesNode(mprisPlayer: string, node: NodeState): boolean {
   }
   return [node.app_name, node.binary_name, node.node_name].some((field) => {
     const f = field.trim().toLowerCase();
-    return f.length > 0 && (f === player || f.includes(player) || player.includes(f));
+    return (
+      f.length > 0 && (f === player || f.includes(player) || player.includes(f))
+    );
   });
 }
 

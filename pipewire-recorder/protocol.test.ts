@@ -144,7 +144,11 @@ const manualWhilePausedWidget = widgetSummary({
   recording_enabled: false,
   track: snap.track ? { ...snap.track, manual: true } : null
 });
-check('widget manual overrides paused state', manualWhilePausedWidget.state, 'recording');
+check(
+  'widget manual overrides paused state',
+  manualWhilePausedWidget.state,
+  'recording'
+);
 check(
   'widget manual overrides paused tooltip',
   manualWhilePausedWidget.tooltip,
