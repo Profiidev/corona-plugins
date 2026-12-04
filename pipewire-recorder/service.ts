@@ -14,10 +14,16 @@ import path from 'path';
 import process, { type ChildProcess } from 'process';
 import type { Context } from 'corona/kit';
 import {
+  type ManualRecordingOptions,
+  type MultiStreamLayout,
   type RecorderSnapshot,
   applyEvent,
+  buildManualCommand,
   formatClock,
+  formatMultiStreamLayout,
+  hasCapability,
   initialSnapshot,
+  isMultiStreamLayout,
   parseEvent
 } from './protocol.ts';
 import { isObject } from './state.ts';
@@ -64,6 +70,36 @@ function parseEnrichMode(mode: Value): EnrichMode {
   return 'default';
 }
 
+function parseStringList(value: Value): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parseOptionalLayout(value: Value): MultiStreamLayout | undefined {
+  return isMultiStreamLayout(value) ? value : undefined;
+}
+
+function parseManualOptions(args: Args): ManualRecordingOptions {
+  const opts: ManualRecordingOptions = {};
+  const targets = parseStringList(args.targets);
+  if (targets.length > 0) {
+    opts.targets = targets;
+  }
+  const layout = parseOptionalLayout(args.layout);
+  if (layout) {
+    opts.layout = layout;
+  }
+  if (typeof args.title === 'string' && args.title.trim().length > 0) {
+    opts.title = args.title.trim();
+  }
+  return opts;
+}
+
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
   cancelManualRecording: async () => {
     await sendCommand({ cmd: 'cancel_manual_recording' });
@@ -106,10 +142,35 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     triggerRestart();
     return 'Restarting recorder…';
   },
+  setBitExactStrict: async ({ enabled }) => {
+    const on = enabled === true;
+    await sendCommand({ cmd: 'set_bit_exact_strict', enabled: on });
+    return on
+      ? 'Strict bit-exact mode enabled'
+      : 'Strict bit-exact mode disabled';
+  },
   setEnabled: async ({ enabled }) => {
     const on = enabled === true;
     await sendCommand({ cmd: 'set_enabled', enabled: on });
     return on ? 'Recording resumed' : 'Recording paused';
+  },
+  setManualTargets: async ({ layout, targets }) => {
+    const cleaned = parseStringList(targets);
+    const parsedLayout = parseOptionalLayout(layout);
+    const payload: Record<string, Value> = {
+      cmd: 'set_manual_targets',
+      targets: cleaned
+    };
+    if (parsedLayout) {
+      payload.layout = parsedLayout;
+    }
+    await sendCommand(payload);
+    if (cleaned.length === 0) {
+      return parsedLayout
+        ? `Manual layout: ${formatMultiStreamLayout(parsedLayout)}`
+        : 'Cleared manual capture sources';
+    }
+    return `Manual sources (${cleaned.length}): ${cleaned.join(', ')}`;
   },
   /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
   setSetting: async ({ key, value }) => {
@@ -125,6 +186,13 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     // `set` refuses a select value that is not one of its options
     set(key, value);
     return null;
+  },
+  setSilenceDetection: async ({ enabled }) => {
+    const on = enabled === true;
+    await sendCommand({ cmd: 'set_silence_detection', enabled: on });
+    return on
+      ? 'Silent stream detection enabled'
+      : 'Silent stream detection disabled';
   },
   setTarget: async ({ mprisPlayer, pipewireTarget }) => {
     const player = String(mprisPlayer ?? '').trim();
@@ -143,8 +211,9 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
   },
-  startManualRecording: async () => {
-    await sendCommand({ cmd: 'start_manual_recording' });
+  startManualRecording: async (args) => {
+    const opts = parseManualOptions(args);
+    await sendCommand(buildManualCommand('start_manual_recording', opts));
     return 'Manual recording started';
   },
   stopManualRecording: async () => {
@@ -156,9 +225,30 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     await sendCommand({ cmd: 'set_enabled', enabled: next });
     return next ? 'Recording resumed' : 'Recording paused';
   },
-  toggleManualRecording: async () => {
+  toggleManualRecording: async (args) => {
     const wasManual = current.manual_recording;
-    await sendCommand({ cmd: 'toggle_manual_recording' });
+    let opts: ManualRecordingOptions | undefined = undefined;
+    if (!wasManual) {
+      const parsed = parseManualOptions(args);
+      if (hasCapability(current, 'multi_stream')) {
+        const targets =
+          parsed.targets && parsed.targets.length > 0
+            ? parsed.targets
+            : current.manual_targets.length > 0
+              ? current.manual_targets
+              : undefined;
+        const layout =
+          parsed.layout ?? (targets ? current.manual_layout : undefined);
+        opts = {
+          ...(layout ? { layout } : {}),
+          ...(targets ? { targets } : {}),
+          ...(parsed.title ? { title: parsed.title } : {})
+        };
+      } else {
+        opts = parsed;
+      }
+    }
+    await sendCommand(buildManualCommand('toggle_manual_recording', opts));
     return wasManual
       ? 'Stopping manual recording…'
       : 'Manual recording started';

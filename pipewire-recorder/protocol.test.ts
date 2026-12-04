@@ -1,12 +1,24 @@
 // Run with `node pipewire-recorder/protocol.test.ts`; throws on the first mismatch.
 import {
+  type NodeState,
   applyEvent,
+  bitExactBadge,
+  buildManualCommand,
+  formatChannelRange,
+  formatChannelSource,
+  formatChannelSources,
   formatClock,
+  formatMultiStreamLayout,
+  formatNodeFormat,
+  formatSampleRate,
+  formatSilenceWarning,
+  hasCapability,
   initialSnapshot,
   isLossy,
   linearToPercent,
   parseEvent,
   percentToLinear,
+  toggleManualTarget,
   widgetSummary
 } from './protocol.ts';
 
@@ -18,9 +30,22 @@ function check(name: string, actual: unknown, expected: unknown): void {
   }
 }
 
+function checkJson(name: string, actual: unknown, expected: unknown): void {
+  const a = JSON.stringify(actual);
+  const b = JSON.stringify(expected);
+  if (a !== b) {
+    throw new Error(`${name}: expected ${b}, got ${a}`);
+  }
+}
+
 check('clock zero', formatClock(0), '0:00');
 check('clock 65s', formatClock(65_000), '1:05');
 check('clock negative', formatClock(-500), '0:00');
+
+check('sample rate 44.1k', formatSampleRate(44_100), '44.1 kHz');
+check('sample rate 48k', formatSampleRate(48_000), '48 kHz');
+check('sample rate 96k', formatSampleRate(96_000), '96 kHz');
+check('sample rate 0', formatSampleRate(0), '');
 
 check('cubic 0%', percentToLinear(0), 0);
 check('cubic 50% -> 0.125 linear', percentToLinear(50), 0.125);
@@ -32,6 +57,7 @@ check('linear 1 -> 100%', linearToPercent(1), 100);
 check('parse ignores log line', parseEvent('INFO started daemon'), null);
 check('parse ignores unknown type', parseEvent('{"type":"bogus"}'), null);
 
+// Legacy snapshot without any #25/#26/#27 additive fields
 const snapLine = JSON.stringify({
   bitrate_kbps: 192,
   capturing: true,
@@ -110,6 +136,438 @@ check('pw_node media_class', snap.pw_node?.media_class, 'Stream/Output/Audio');
 check('opus is lossy', isLossy('opus'), true);
 check('wav is lossless', isLossy('wav'), false);
 
+// Legacy safe defaults for #25, #26, #27
+checkJson('legacy capabilities default', snap.capabilities, []);
+check('legacy hasCapability false', hasCapability(snap, 'bit_exact'), false);
+check('legacy bit_exact_strict default', snap.bit_exact_strict, false);
+check('legacy bit_exact_status default', snap.bit_exact_status, null);
+check('legacy bit_exact_detail default', snap.bit_exact_detail, null);
+check(
+  'legacy silence_detection_enabled default',
+  snap.silence_detection_enabled,
+  false
+);
+checkJson('legacy manual_targets default', snap.manual_targets, []);
+check('legacy manual_layout default', snap.manual_layout, 'separate_channels');
+check('legacy pw_node state default', snap.pw_node?.state, 'unknown');
+check('legacy pw_node sample_rate default', snap.pw_node?.sample_rate, null);
+check('legacy pw_node channels default', snap.pw_node?.channels, null);
+check(
+  'legacy pw_node native_format default',
+  snap.pw_node?.native_format,
+  null
+);
+check(
+  'legacy node format line null',
+  snap.pw_node ? formatNodeFormat(snap.pw_node) : 'missing',
+  null
+);
+check('legacy track sample_rate default', snap.track?.sample_rate, 0);
+check('legacy track channels default', snap.track?.channels, 0);
+check('legacy track bit_depth default', snap.track?.bit_depth, 0);
+check('legacy track bit_exact default', snap.track?.bit_exact, 'unverified');
+check('legacy track stream_silent default', snap.track?.stream_silent, false);
+check('legacy track silent_ms default', snap.track?.silent_ms, 0);
+checkJson('legacy track sources default', snap.track?.sources, []);
+check('legacy track layout default', snap.track?.layout, null);
+check('legacy bitExactBadge hidden', bitExactBadge(snap), null);
+
+// Legacy streams event normalization
+const legacyStreams = parseEvent(
+  JSON.stringify({
+    mpris_players: [],
+    pipewire_nodes: [
+      {
+        app_name: 'Firefox',
+        binary_name: 'firefox',
+        id: 12,
+        is_unity: true,
+        media_name: 'AudioStream',
+        mute: false,
+        node_name: 'Firefox',
+        serial: 44,
+        volume: 1
+      }
+    ],
+    type: 'streams'
+  })
+);
+check('legacy streams parsed', legacyStreams?.type, 'streams');
+if (legacyStreams?.type === 'streams') {
+  check(
+    'legacy stream node state default',
+    legacyStreams.pipewire_nodes[0]?.state,
+    'unknown'
+  );
+  check(
+    'legacy stream node sample_rate default',
+    legacyStreams.pipewire_nodes[0]?.sample_rate,
+    null
+  );
+}
+
+// Full new snapshot (#25 + #26 + #27)
+const modernSnapLine = JSON.stringify({
+  bit_exact_detail: 'Graph clock locked at 44100 Hz (S16LE, 2ch)',
+  bit_exact_status: 'verified',
+  bit_exact_strict: true,
+  bitrate_kbps: 320,
+  capabilities: ['bit_exact', 'silence_detection', 'multi_stream'],
+  capturing: true,
+  deezer_itunes: false,
+  enforce_unity_volume: true,
+  enrichment_enabled: false,
+  index_count: 42,
+  language: 'en',
+  lrclib: true,
+  manual_layout: 'multi_track',
+  manual_recording: true,
+  manual_targets: ['alsa_output.speakers', 'alsa_input.usb_mic'],
+  mpris_player: '',
+  musicbrainz: true,
+  output_dir: '/home/user/Music/Recordings',
+  output_format: 'flac',
+  pipewire_target: 'alsa_output.speakers',
+  player: null,
+  pw_node: {
+    app_name: 'Speakers',
+    binary_name: '',
+    channels: 2,
+    id: 55,
+    is_unity: true,
+    media_class: 'Audio/Sink',
+    media_name: 'Built-in Audio',
+    mute: false,
+    native_format: 'F32P',
+    node_name: 'alsa_output.speakers',
+    sample_rate: 48_000,
+    serial: 55,
+    state: 'running',
+    volume: 1
+  },
+  recording_enabled: true,
+  silence_detection_enabled: true,
+  track: {
+    album: 'Manual Recordings',
+    artist: 'Manual',
+    bit_depth: 16,
+    bit_exact: 'verified',
+    captured_ms: 15_000,
+    channels: 3,
+    duration_ms: 0,
+    layout: 'multi_track',
+    manual: true,
+    reason: null,
+    sample_rate: 44_100,
+    silent_ms: 4000,
+    sources: [
+      {
+        channels: [0, 1],
+        media_class: 'Audio/Sink',
+        name: 'Speakers',
+        target: 'alsa_output.speakers'
+      },
+      {
+        channels: [2],
+        media_class: 'Audio/Source',
+        name: 'USB Mic',
+        target: 'alsa_input.usb_mic'
+      }
+    ],
+    status: 'recording',
+    stream_silent: true,
+    title: 'Podcast Ep 1',
+    track_id: 'manual-1'
+  },
+  track_end_grace_ms: 3000,
+  type: 'snapshot',
+  virtual_sink: {
+    active: false,
+    enabled: false,
+    playback_name: 'PipeWire Recorder Playback',
+    playback_node_name: 'pipewire_recorder_capture.playback',
+    routed: false,
+    sink_name: 'pipewire_recorder_capture'
+  }
+});
+
+const parsedModern = parseEvent(modernSnapLine);
+check('modern snapshot parsed', parsedModern?.type, 'snapshot');
+const modernSnap = parsedModern
+  ? applyEvent(initialSnapshot(), parsedModern)
+  : initialSnapshot();
+
+check('modern has bit_exact', hasCapability(modernSnap, 'bit_exact'), true);
+check(
+  'modern has silence_detection',
+  hasCapability(modernSnap, 'silence_detection'),
+  true
+);
+check(
+  'modern has multi_stream',
+  hasCapability(modernSnap, 'multi_stream'),
+  true
+);
+check('modern bit_exact_strict', modernSnap.bit_exact_strict, true);
+check('modern bit_exact_status', modernSnap.bit_exact_status, 'verified');
+check(
+  'modern silence_detection_enabled',
+  modernSnap.silence_detection_enabled,
+  true
+);
+check('modern manual_layout', modernSnap.manual_layout, 'multi_track');
+checkJson('modern manual_targets', modernSnap.manual_targets, [
+  'alsa_output.speakers',
+  'alsa_input.usb_mic'
+]);
+check(
+  'modern pw_node format line',
+  modernSnap.pw_node ? formatNodeFormat(modernSnap.pw_node) : null,
+  '48 kHz · 2ch · F32P · running'
+);
+check('modern track sample_rate', modernSnap.track?.sample_rate, 44_100);
+check('modern track bit_depth', modernSnap.track?.bit_depth, 16);
+check('modern track stream_silent', modernSnap.track?.stream_silent, true);
+check('modern track silent_ms', modernSnap.track?.silent_ms, 4000);
+check('modern track layout', modernSnap.track?.layout, 'multi_track');
+check('modern track sources count', modernSnap.track?.sources.length, 2);
+
+// Bit-exact badge tests
+const verifiedBadge = bitExactBadge(modernSnap);
+check(
+  'verified badge label',
+  verifiedBadge?.label,
+  'Bit-Exact · 44.1 kHz / 16-bit'
+);
+check('verified badge tone', verifiedBadge?.tone, 'ok');
+check(
+  'verified badge tooltip',
+  verifiedBadge?.tooltip,
+  'Graph clock locked at 44100 Hz (S16LE, 2ch)'
+);
+
+const resampledSnap = {
+  ...modernSnap,
+  bit_exact_detail: 'Graph clock running at 48000 Hz while source is 44100 Hz',
+  bit_exact_status: {
+    clock_resampled: { graph_rate: 48_000, source_rate: 44_100 }
+  },
+  bit_exact_strict: false,
+  track: modernSnap.track
+    ? {
+        ...modernSnap.track,
+        bit_exact: {
+          clock_resampled: { graph_rate: 48_000, source_rate: 44_100 }
+        }
+      }
+    : null
+};
+const resampledWarn = bitExactBadge(resampledSnap);
+check(
+  'resampled badge label',
+  resampledWarn?.label,
+  'Resampled (44.1 → 48 kHz)'
+);
+check('resampled badge warn tone', resampledWarn?.tone, 'warn');
+check(
+  'resampled tooltip includes detail',
+  resampledWarn?.tooltip.includes('48000 Hz'),
+  true
+);
+check(
+  'resampled tooltip includes remediation',
+  resampledWarn?.tooltip.includes('default.clock.allowed-rates'),
+  true
+);
+
+const resampledStrict = bitExactBadge({
+  ...resampledSnap,
+  bit_exact_strict: true
+});
+check('resampled strict tone error', resampledStrict?.tone, 'error');
+
+const reducedDepthBadge = bitExactBadge({
+  ...modernSnap,
+  bit_exact_strict: false,
+  track: modernSnap.track
+    ? {
+        ...modernSnap.track,
+        bit_exact: {
+          bit_depth_reduced: {
+            capture_format: 'S16LE',
+            source_format: 'S24LE'
+          }
+        }
+      }
+    : null
+});
+check(
+  'bit depth reduced label',
+  reducedDepthBadge?.label,
+  'Bit-depth reduced (S24LE → S16LE)'
+);
+check('bit depth reduced tone', reducedDepthBadge?.tone, 'warn');
+
+const channelsChangedBadge = bitExactBadge({
+  ...modernSnap,
+  bit_exact_strict: true,
+  track: modernSnap.track
+    ? {
+        ...modernSnap.track,
+        bit_exact: {
+          channel_count_changed: {
+            capture_channels: 2,
+            source_channels: 6
+          }
+        }
+      }
+    : null
+});
+check(
+  'channel count changed label',
+  channelsChangedBadge?.label,
+  'Channels changed (6 → 2ch)'
+);
+check('channel count changed tone', channelsChangedBadge?.tone, 'error');
+
+// Channel assignment formatting (0-based backend -> 1-based human)
+check('channel range stereo', formatChannelRange([0, 1]), 'Ch 1–2');
+check('channel range mono', formatChannelRange([2]), 'Ch 3');
+check(
+  'channel range non-contiguous',
+  formatChannelRange([0, 2, 3]),
+  'Ch 1, 3–4'
+);
+check(
+  'channel source single',
+  formatChannelSource({
+    channels: [0, 1],
+    media_class: 'Audio/Sink',
+    name: 'Speakers',
+    target: 'alsa_output.speakers'
+  }),
+  'Ch 1–2: Speakers'
+);
+check(
+  'channel sources combined',
+  formatChannelSources(modernSnap.track?.sources ?? []),
+  'Ch 1–2: Speakers · Ch 3: USB Mic'
+);
+check(
+  'layout label separate',
+  formatMultiStreamLayout('separate_channels'),
+  'Separate channels'
+);
+check(
+  'layout label multi_track',
+  formatMultiStreamLayout('multi_track'),
+  'Multi-track (.mka)'
+);
+check(
+  'layout label mix_down',
+  formatMultiStreamLayout('mix_down'),
+  'Stereo mixdown'
+);
+
+// Silence warning EN/DE
+check(
+  'silence warning EN with time',
+  formatSilenceWarning(4000, 'en'),
+  'No signal (silent · 0:04)'
+);
+check(
+  'silence warning DE with time',
+  formatSilenceWarning(4000, 'de'),
+  'Kein Signal (stumm · 0:04)'
+);
+check(
+  'silence warning EN short',
+  formatSilenceWarning(500, 'en'),
+  'No signal (silent)'
+);
+check(
+  'silence warning DE short',
+  formatSilenceWarning(500, 'de_DE'),
+  'Kein Signal (stumm)'
+);
+
+// Manual command builder backwards compatibility
+checkJson('manual cmd no args', buildManualCommand('start_manual_recording'), {
+  cmd: 'start_manual_recording'
+});
+checkJson(
+  'manual cmd empty optionals omitted',
+  buildManualCommand('toggle_manual_recording', {
+    targets: ['  '],
+    title: '   '
+  }),
+  { cmd: 'toggle_manual_recording' }
+);
+checkJson(
+  'manual cmd full options',
+  buildManualCommand('start_manual_recording', {
+    layout: 'multi_track',
+    targets: ['alsa_output.speakers', 'alsa_input.usb_mic'],
+    title: 'Interview'
+  }),
+  {
+    cmd: 'start_manual_recording',
+    layout: 'multi_track',
+    targets: ['alsa_output.speakers', 'alsa_input.usb_mic'],
+    title: 'Interview'
+  }
+);
+
+// Multi-select target toggling
+const sampleSink: NodeState = {
+  app_name: 'Speakers',
+  binary_name: '',
+  channels: 2,
+  id: 55,
+  is_unity: true,
+  media_class: 'Audio/Sink',
+  media_name: 'Speakers',
+  mute: false,
+  native_format: 'F32P',
+  node_name: 'alsa_output.speakers',
+  sample_rate: 48_000,
+  serial: 55,
+  state: 'running',
+  volume: 1
+};
+const sampleApp: NodeState = {
+  app_name: 'VLC',
+  binary_name: 'vlc',
+  channels: 2,
+  id: 77,
+  is_unity: true,
+  media_class: 'Stream/Output/Audio',
+  media_name: 'VLC',
+  mute: false,
+  native_format: 'S16LE',
+  node_name: 'VLC media player',
+  sample_rate: 44_100,
+  serial: 188,
+  state: 'running',
+  volume: 1
+};
+checkJson(
+  'toggleManualTarget adds sink',
+  toggleManualTarget([], sampleSink, true, true),
+  ['alsa_output.speakers']
+);
+checkJson(
+  'toggleManualTarget deduplicates existing match',
+  toggleManualTarget(['vlc'], sampleApp, false, true),
+  ['vlc']
+);
+checkJson(
+  'toggleManualTarget removes matching alias',
+  toggleManualTarget(['vlc', 'alsa_output.speakers'], sampleApp, false, false),
+  ['alsa_output.speakers']
+);
+
+// Existing widgetSummary assertions (must stay backwards-compatible)
 const noPlayerWidget = widgetSummary({
   ...snap,
   mpris_player: '',
@@ -138,6 +596,21 @@ check(
   'PipeWire Recorder · Ready (alsa_input.usb-Blue_Yeti)'
 );
 
+const multiTargetReadyWidget = widgetSummary({
+  ...modernSnap,
+  manual_recording: false,
+  mpris_player: '',
+  pipewire_target: '',
+  player: null,
+  track: null
+});
+check('widget multi target ready state', multiTargetReadyWidget.state, 'ready');
+check(
+  'widget multi target ready tooltip',
+  multiTargetReadyWidget.tooltip,
+  'PipeWire Recorder · Ready (2 manual sources)'
+);
+
 const manualWhilePausedWidget = widgetSummary({
   ...snap,
   manual_recording: true,
@@ -153,6 +626,14 @@ check(
   'widget manual overrides paused tooltip',
   manualWhilePausedWidget.tooltip,
   'Manual recording · Daft Punk – Digital Love (0:42) (middle-click to stop & save)'
+);
+
+const modernManualWidget = widgetSummary(modernSnap);
+check('widget modern manual state', modernManualWidget.state, 'recording');
+check(
+  'widget modern manual tooltip',
+  modernManualWidget.tooltip,
+  'Manual recording · Manual – Podcast Ep 1 (0:15) · Ch 1–2: Speakers · Ch 3: USB Mic · No signal (silent · 0:04) (middle-click to stop & save)'
 );
 
 const manualNoTrackWidget = widgetSummary({

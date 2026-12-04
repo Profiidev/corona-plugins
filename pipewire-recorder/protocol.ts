@@ -5,6 +5,54 @@ export type TrackStatus = 'recording' | 'paused' | 'skipped' | 'invalidated';
 export type DaemonStatus = 'starting' | 'running' | 'stopped' | 'error';
 export type OutputFormat = 'flac' | 'wav' | 'mp3' | 'opus' | 'ogg' | 'm4a';
 
+export type BitExactStatus =
+  | 'verified'
+  | 'unverified'
+  | {
+      clock_resampled: {
+        graph_rate: number;
+        source_rate: number;
+      };
+    }
+  | {
+      bit_depth_reduced: {
+        capture_format: string;
+        source_format: string;
+      };
+    }
+  | {
+      channel_count_changed: {
+        capture_channels: number;
+        source_channels: number;
+      };
+    };
+
+export type MultiStreamLayout =
+  | 'separate_channels'
+  | 'multi_track'
+  | 'mix_down';
+
+export type ChannelSource = {
+  channels: number[];
+  media_class: string;
+  name: string;
+  target: string;
+};
+
+export type ManualRecordingOptions = {
+  layout?: MultiStreamLayout;
+  targets?: string[];
+  title?: string;
+};
+
+export type BitExactTone = 'ok' | 'warn' | 'error' | 'muted';
+
+export type BitExactBadge = {
+  label: string;
+  tone: BitExactTone;
+  tooltip: string;
+};
+
 export type PlayerState = {
   bus: string;
   status: PlaybackStatus;
@@ -22,6 +70,10 @@ export type NodeState = {
   volume: number | null;
   mute: boolean;
   is_unity: boolean;
+  state: string;
+  sample_rate: number | null;
+  channels: number | null;
+  native_format: string | null;
 };
 
 export type VirtualSinkState = {
@@ -43,6 +95,14 @@ export type TrackState = {
   status: TrackStatus;
   reason: string | null;
   manual?: boolean;
+  sample_rate: number;
+  channels: number;
+  bit_depth: number;
+  bit_exact: BitExactStatus;
+  stream_silent: boolean;
+  silent_ms: number;
+  sources: ChannelSource[];
+  layout: MultiStreamLayout | null;
 };
 
 export type RecordedEntry = {
@@ -70,6 +130,7 @@ export type StreamsInfo = {
 export type RecorderSnapshot = {
   daemon: DaemonStatus;
   error: string | null;
+  capabilities: string[];
   recording_enabled: boolean;
   manual_recording: boolean;
   capturing: boolean;
@@ -79,6 +140,12 @@ export type RecorderSnapshot = {
   mpris_player: string;
   pipewire_target: string;
   enforce_unity_volume: boolean;
+  bit_exact_strict: boolean;
+  bit_exact_status: BitExactStatus | null;
+  bit_exact_detail: string | null;
+  silence_detection_enabled: boolean;
+  manual_targets: string[];
+  manual_layout: MultiStreamLayout;
   track_end_grace_ms: number;
   language: string;
   enrichment_enabled: boolean;
@@ -145,7 +212,11 @@ export function initialSnapshot(defaults?: {
   deezer_itunes?: boolean;
 }): RecorderSnapshot {
   return {
+    bit_exact_detail: null,
+    bit_exact_status: null,
+    bit_exact_strict: false,
     bitrate_kbps: defaults?.bitrate_kbps ?? 320,
+    capabilities: [],
     capturing: false,
     daemon: 'starting',
     deezer_itunes: defaults?.deezer_itunes ?? false,
@@ -155,7 +226,9 @@ export function initialSnapshot(defaults?: {
     index_count: 0,
     language: defaults?.language ?? 'en',
     lrclib: defaults?.lrclib ?? true,
+    manual_layout: 'separate_channels',
     manual_recording: false,
+    manual_targets: [],
     mpris_player: defaults?.mpris_player ?? '',
     musicbrainz: defaults?.musicbrainz ?? true,
     output_dir: defaults?.output_dir ?? '~/Music/Recordings',
@@ -164,6 +237,7 @@ export function initialSnapshot(defaults?: {
     player: null,
     pw_node: null,
     recording_enabled: defaults?.recording_enabled ?? true,
+    silence_detection_enabled: false,
     track: null,
     track_end_grace_ms: defaults?.track_end_grace_ms ?? 3000,
     virtual_sink: {
@@ -177,8 +251,199 @@ export function initialSnapshot(defaults?: {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function isMultiStreamLayout(
+  value: unknown
+): value is MultiStreamLayout {
+  return (
+    value === 'separate_channels' ||
+    value === 'multi_track' ||
+    value === 'mix_down'
+  );
+}
+
+function normalizeMultiStreamLayout(value: unknown): MultiStreamLayout {
+  return isMultiStreamLayout(value) ? value : 'separate_channels';
+}
+
+function normalizeOptionalMultiStreamLayout(
+  value: unknown
+): MultiStreamLayout | null {
+  return isMultiStreamLayout(value) ? value : null;
+}
+
+function normalizeBitExactStatus(value: unknown): BitExactStatus {
+  if (value === 'verified' || value === 'unverified') {
+    return value;
+  }
+  if (!isRecord(value)) {
+    return 'unverified';
+  }
+  if (isRecord(value.clock_resampled)) {
+    const { graph_rate, source_rate } = value.clock_resampled;
+    if (
+      typeof source_rate === 'number' &&
+      Number.isFinite(source_rate) &&
+      typeof graph_rate === 'number' &&
+      Number.isFinite(graph_rate)
+    ) {
+      return { clock_resampled: { graph_rate, source_rate } };
+    }
+  }
+  if (isRecord(value.bit_depth_reduced)) {
+    const { capture_format, source_format } = value.bit_depth_reduced;
+    if (
+      typeof source_format === 'string' &&
+      typeof capture_format === 'string'
+    ) {
+      return { bit_depth_reduced: { capture_format, source_format } };
+    }
+  }
+  if (isRecord(value.channel_count_changed)) {
+    const { capture_channels, source_channels } = value.channel_count_changed;
+    if (
+      typeof source_channels === 'number' &&
+      Number.isFinite(source_channels) &&
+      typeof capture_channels === 'number' &&
+      Number.isFinite(capture_channels)
+    ) {
+      return { channel_count_changed: { capture_channels, source_channels } };
+    }
+  }
+  return 'unverified';
+}
+
+function normalizeOptionalBitExactStatus(
+  value: unknown
+): BitExactStatus | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return normalizeBitExactStatus(value);
+}
+
+function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function normalizeChannelSources(value: unknown): ChannelSource[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const sources: ChannelSource[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const target = typeof item.target === 'string' ? item.target : '';
+    const name = typeof item.name === 'string' ? item.name : target;
+    const mediaClass =
+      typeof item.media_class === 'string' ? item.media_class : '';
+    const channels = Array.isArray(item.channels)
+      ? item.channels.filter(
+          (c): c is number => typeof c === 'number' && Number.isFinite(c)
+        )
+      : [];
+    if (target || name) {
+      sources.push({
+        channels,
+        media_class: mediaClass,
+        name,
+        target
+      });
+    }
+  }
+  return sources;
+}
+
+function normalizeNodeState(value: unknown): NodeState | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const node = value as Partial<NodeState>;
+  return {
+    app_name: typeof node.app_name === 'string' ? node.app_name : '',
+    binary_name: typeof node.binary_name === 'string' ? node.binary_name : '',
+    channels:
+      typeof node.channels === 'number' && Number.isFinite(node.channels)
+        ? node.channels
+        : null,
+    id: typeof node.id === 'number' ? node.id : 0,
+    is_unity: node.is_unity === true,
+    ...(typeof node.media_class === 'string'
+      ? { media_class: node.media_class }
+      : {}),
+    media_name: typeof node.media_name === 'string' ? node.media_name : '',
+    mute: node.mute === true,
+    native_format:
+      typeof node.native_format === 'string' ? node.native_format : null,
+    node_name: typeof node.node_name === 'string' ? node.node_name : '',
+    sample_rate:
+      typeof node.sample_rate === 'number' && Number.isFinite(node.sample_rate)
+        ? node.sample_rate
+        : null,
+    serial: typeof node.serial === 'number' ? node.serial : 0,
+    state:
+      typeof node.state === 'string' && node.state ? node.state : 'unknown',
+    volume: typeof node.volume === 'number' ? node.volume : null
+  };
+}
+
+function normalizeTrackState(value: unknown): TrackState | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const track = value as Partial<TrackState>;
+  return {
+    album: typeof track.album === 'string' ? track.album : '',
+    artist: typeof track.artist === 'string' ? track.artist : '',
+    bit_depth:
+      typeof track.bit_depth === 'number' && Number.isFinite(track.bit_depth)
+        ? track.bit_depth
+        : 0,
+    bit_exact: normalizeBitExactStatus(track.bit_exact),
+    captured_ms:
+      typeof track.captured_ms === 'number' &&
+      Number.isFinite(track.captured_ms)
+        ? track.captured_ms
+        : 0,
+    channels:
+      typeof track.channels === 'number' && Number.isFinite(track.channels)
+        ? track.channels
+        : 0,
+    duration_ms:
+      typeof track.duration_ms === 'number' &&
+      Number.isFinite(track.duration_ms)
+        ? track.duration_ms
+        : 0,
+    layout: normalizeOptionalMultiStreamLayout(track.layout),
+    ...(typeof track.manual === 'boolean' ? { manual: track.manual } : {}),
+    reason: typeof track.reason === 'string' ? track.reason : null,
+    sample_rate:
+      typeof track.sample_rate === 'number' &&
+      Number.isFinite(track.sample_rate)
+        ? track.sample_rate
+        : 0,
+    silent_ms:
+      typeof track.silent_ms === 'number' && Number.isFinite(track.silent_ms)
+        ? track.silent_ms
+        : 0,
+    sources: normalizeChannelSources(track.sources),
+    status: track.status ?? 'recording',
+    stream_silent: track.stream_silent === true,
+    title: typeof track.title === 'string' ? track.title : '',
+    track_id: typeof track.track_id === 'string' ? track.track_id : ''
+  };
+}
+
 function isIpcEvent(value: unknown): value is IpcEvent {
-  if (typeof value !== 'object' || value === null || !('type' in value)) {
+  if (!isRecord(value) || !('type' in value)) {
     return false;
   }
   switch (value.type) {
@@ -203,7 +468,45 @@ export function parseEvent(line: string): IpcEvent | null {
   }
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    return isIpcEvent(parsed) ? parsed : null;
+    if (!isIpcEvent(parsed)) {
+      return null;
+    }
+    if (parsed.type === 'snapshot') {
+      return {
+        ...parsed,
+        bit_exact_detail:
+          typeof parsed.bit_exact_detail === 'string'
+            ? parsed.bit_exact_detail
+            : null,
+        bit_exact_status: normalizeOptionalBitExactStatus(
+          parsed.bit_exact_status
+        ),
+        bit_exact_strict: parsed.bit_exact_strict === true,
+        capabilities: normalizeStringArray(parsed.capabilities),
+        manual_layout: normalizeMultiStreamLayout(parsed.manual_layout),
+        manual_recording: parsed.manual_recording === true,
+        manual_targets: normalizeStringArray(parsed.manual_targets),
+        pw_node: normalizeNodeState(parsed.pw_node),
+        silence_detection_enabled: parsed.silence_detection_enabled === true,
+        track: normalizeTrackState(parsed.track)
+      };
+    }
+    if (parsed.type === 'streams') {
+      const nodes: NodeState[] = [];
+      if (Array.isArray(parsed.pipewire_nodes)) {
+        for (const raw of parsed.pipewire_nodes) {
+          const normalized = normalizeNodeState(raw);
+          if (normalized) {
+            nodes.push(normalized);
+          }
+        }
+      }
+      return {
+        ...parsed,
+        pipewire_nodes: nodes
+      };
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -216,7 +519,16 @@ export function applyEvent(
   switch (event.type) {
     case 'snapshot': {
       return {
+        bit_exact_detail:
+          typeof event.bit_exact_detail === 'string'
+            ? event.bit_exact_detail
+            : null,
+        bit_exact_status: normalizeOptionalBitExactStatus(
+          event.bit_exact_status
+        ),
+        bit_exact_strict: event.bit_exact_strict === true,
         bitrate_kbps: event.bitrate_kbps,
+        capabilities: normalizeStringArray(event.capabilities),
         capturing: event.capturing,
         daemon: 'running',
         deezer_itunes: event.deezer_itunes,
@@ -226,16 +538,19 @@ export function applyEvent(
         index_count: event.index_count,
         language: event.language,
         lrclib: event.lrclib,
+        manual_layout: normalizeMultiStreamLayout(event.manual_layout),
         manual_recording: event.manual_recording ?? false,
+        manual_targets: normalizeStringArray(event.manual_targets),
         mpris_player: event.mpris_player,
         musicbrainz: event.musicbrainz,
         output_dir: event.output_dir,
         output_format: event.output_format,
         pipewire_target: event.pipewire_target,
         player: event.player,
-        pw_node: event.pw_node,
+        pw_node: normalizeNodeState(event.pw_node),
         recording_enabled: event.recording_enabled,
-        track: event.track,
+        silence_detection_enabled: event.silence_detection_enabled === true,
+        track: normalizeTrackState(event.track),
         track_end_grace_ms: event.track_end_grace_ms,
         virtual_sink: event.virtual_sink
       };
@@ -266,6 +581,13 @@ export function applyEvent(
   }
 }
 
+export function hasCapability(
+  snap: RecorderSnapshot | null | undefined,
+  capability: string
+): boolean {
+  return snap?.capabilities.includes(capability) === true;
+}
+
 /** Lossy formats take a bitrate; FLAC and WAV ignore it. */
 export function isLossy(format: OutputFormat): boolean {
   return format !== 'flac' && format !== 'wav';
@@ -276,6 +598,255 @@ export function formatClock(ms: number): string {
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
   return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+export function formatSampleRate(hz: number): string {
+  if (!Number.isFinite(hz) || hz <= 0) {
+    return '';
+  }
+  const khz = hz / 1000;
+  return `${Number(khz.toFixed(2))} kHz`;
+}
+
+export function formatNodeFormat(node: NodeState): string | null {
+  const parts: string[] = [];
+  if (node.sample_rate !== null && node.sample_rate > 0) {
+    parts.push(formatSampleRate(node.sample_rate));
+  }
+  if (node.channels !== null && node.channels > 0) {
+    parts.push(`${node.channels}ch`);
+  }
+  if (node.native_format) {
+    parts.push(node.native_format);
+  }
+  if (node.state && node.state !== 'unknown') {
+    parts.push(node.state);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/** Formats 0-based channel indices from the daemon as human 1-based ranges (e.g. `[0, 1]` -> `Ch 1–2`). */
+export function formatChannelRange(channels: number[]): string {
+  const sorted = [
+    ...new Set(channels.filter((c) => Number.isInteger(c) && c >= 0))
+  ]
+    .toSorted((a, b) => a - b)
+    .map((c) => c + 1);
+  const [first] = sorted;
+  if (first === undefined) {
+    return '';
+  }
+  const ranges: string[] = [];
+  let start = first;
+  let prev = first;
+  for (let i = 1; i < sorted.length; i += 1) {
+    const curr = sorted[i];
+    if (curr === prev + 1) {
+      prev = curr;
+    } else {
+      ranges.push(start === prev ? String(start) : `${start}–${prev}`);
+      start = curr;
+      prev = curr;
+    }
+  }
+  ranges.push(start === prev ? String(start) : `${start}–${prev}`);
+  return `Ch ${ranges.join(', ')}`;
+}
+
+export function formatChannelSource(source: ChannelSource): string {
+  const label = source.name || source.target;
+  const ch = formatChannelRange(source.channels);
+  return ch ? `${ch}: ${label}` : label;
+}
+
+export function formatChannelSources(sources: ChannelSource[]): string {
+  return sources.map(formatChannelSource).join(' · ');
+}
+
+export function formatMultiStreamLayout(layout: MultiStreamLayout): string {
+  switch (layout) {
+    case 'separate_channels': {
+      return 'Separate channels';
+    }
+    case 'multi_track': {
+      return 'Multi-track (.mka)';
+    }
+    case 'mix_down': {
+      return 'Stereo mixdown';
+    }
+    default: {
+      return 'Separate channels';
+    }
+  }
+}
+
+export function formatSilenceWarning(
+  silentMs: number,
+  language?: string
+): string {
+  const isGerman = language?.toLowerCase().startsWith('de') === true;
+  const base = isGerman ? 'Kein Signal (stumm)' : 'No signal (silent)';
+  if (silentMs >= 1000) {
+    const label = isGerman ? 'Kein Signal (stumm' : 'No signal (silent';
+    return `${label} · ${formatClock(silentMs)})`;
+  }
+  return base;
+}
+
+export function bitExactBadge(snap: RecorderSnapshot): BitExactBadge | null {
+  if (!hasCapability(snap, 'bit_exact')) {
+    return null;
+  }
+  const { track } = snap;
+  const status: BitExactStatus | null = track
+    ? track.bit_exact !== 'unverified'
+      ? track.bit_exact
+      : (snap.bit_exact_status ?? 'unverified')
+    : snap.bit_exact_status;
+  if (!status) {
+    return null;
+  }
+
+  const sampleRate =
+    track && track.sample_rate > 0
+      ? track.sample_rate
+      : (snap.pw_node?.sample_rate ?? 0);
+  const bitDepth = track && track.bit_depth > 0 ? track.bit_depth : 0;
+  const specParts: string[] = [];
+  if (sampleRate > 0) {
+    specParts.push(formatSampleRate(sampleRate));
+  }
+  if (bitDepth > 0) {
+    specParts.push(`${bitDepth}-bit`);
+  }
+  const spec = specParts.join(' / ');
+
+  if (status === 'verified') {
+    return {
+      label: spec ? `Bit-Exact · ${spec}` : 'Bit-Exact',
+      tone: 'ok',
+      tooltip:
+        snap.bit_exact_detail ||
+        'Capture matches source sample rate, bit depth, and channels.'
+    };
+  }
+
+  if (status === 'unverified') {
+    if (!spec && !snap.bit_exact_detail) {
+      return null;
+    }
+    return {
+      label: spec || 'Unverified',
+      tone: 'muted',
+      tooltip:
+        snap.bit_exact_detail ||
+        'Bit-exact status could not be verified for this stream.'
+    };
+  }
+
+  const tone: BitExactTone = snap.bit_exact_strict ? 'error' : 'warn';
+
+  if ('clock_resampled' in status) {
+    const { graph_rate, source_rate } = status.clock_resampled;
+    const src = formatSampleRate(source_rate).replace(/ kHz$/, '');
+    const dst = formatSampleRate(graph_rate);
+    const advice =
+      'Add the source rate to PipeWire default.clock.allowed-rates in pipewire.conf to avoid resampling.';
+    return {
+      label: src && dst ? `Resampled (${src} → ${dst})` : 'Resampled',
+      tone,
+      tooltip: snap.bit_exact_detail
+        ? `${snap.bit_exact_detail}\n${advice}`
+        : advice
+    };
+  }
+
+  if ('bit_depth_reduced' in status) {
+    const { capture_format, source_format } = status.bit_depth_reduced;
+    const advice = 'Capture bit depth is lower than the source stream format.';
+    return {
+      label: `Bit-depth reduced (${source_format} → ${capture_format})`,
+      tone,
+      tooltip: snap.bit_exact_detail
+        ? `${snap.bit_exact_detail}\n${advice}`
+        : advice
+    };
+  }
+
+  const { capture_channels, source_channels } = status.channel_count_changed;
+  const advice = 'Capture channel count differs from the source stream.';
+  return {
+    label: `Channels changed (${source_channels} → ${capture_channels}ch)`,
+    tone,
+    tooltip: snap.bit_exact_detail
+      ? `${snap.bit_exact_detail}\n${advice}`
+      : advice
+  };
+}
+
+/** Builds a backwards-compatible manual recording IPC command, omitting empty optional keys. */
+export function buildManualCommand(
+  cmd: 'start_manual_recording' | 'toggle_manual_recording',
+  options?: ManualRecordingOptions
+): Record<string, string | string[]> {
+  const payload: Record<string, string | string[]> = { cmd };
+  if (options?.layout) {
+    payload.layout = options.layout;
+  }
+  if (options?.targets && options.targets.length > 0) {
+    const cleaned = options.targets
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0);
+    if (cleaned.length > 0) {
+      payload.targets = cleaned;
+    }
+  }
+  const title = options?.title?.trim();
+  if (title) {
+    payload.title = title;
+  }
+  return payload;
+}
+
+export function matchesPipeWireTarget(
+  target: string,
+  node: NodeState
+): boolean {
+  const needle = target.trim().toLowerCase();
+  if (!needle) {
+    return false;
+  }
+  return (
+    String(node.serial) === needle ||
+    String(node.id) === needle ||
+    node.node_name.toLowerCase() === needle ||
+    node.app_name.toLowerCase() === needle ||
+    node.binary_name.toLowerCase() === needle
+  );
+}
+
+export function manualTargetId(node: NodeState, isDevice: boolean): string {
+  if (isDevice) {
+    return node.node_name || String(node.serial);
+  }
+  return (
+    node.node_name || node.app_name || node.binary_name || String(node.serial)
+  );
+}
+
+export function toggleManualTarget(
+  current: string[],
+  node: NodeState,
+  isDevice: boolean,
+  enabled: boolean
+): string[] {
+  if (!enabled) {
+    return current.filter((t) => !matchesPipeWireTarget(t, node));
+  }
+  if (current.some((t) => matchesPipeWireTarget(t, node))) {
+    return current;
+  }
+  return [...current, manualTargetId(node, isDevice)];
 }
 
 /** Converts PipeWire linear channel volume (`0..1`) to cubic UI slider percent (`0..100`), matching Corona's audio mixer & wpctl. */
@@ -308,9 +879,16 @@ export function widgetSummary(snap: RecorderSnapshot | null): {
     const detail = snap.track
       ? ` · ${snap.track.artist} – ${snap.track.title} (${formatClock(snap.track.captured_ms)})`
       : '';
+    const sourcesInfo =
+      snap.track && snap.track.sources.length > 0
+        ? ` · ${formatChannelSources(snap.track.sources)}`
+        : '';
+    const silentInfo = snap.track?.stream_silent
+      ? ` · ${formatSilenceWarning(snap.track.silent_ms, snap.language)}`
+      : '';
     return {
       state: 'recording',
-      tooltip: `Manual recording${detail} (middle-click to stop & save)`
+      tooltip: `Manual recording${detail}${sourcesInfo}${silentInfo} (middle-click to stop & save)`
     };
   }
   if (!snap.recording_enabled) {
@@ -348,6 +926,16 @@ export function widgetSummary(snap: RecorderSnapshot | null): {
     return {
       state: 'ready',
       tooltip: `PipeWire Recorder · Ready (${snap.pipewire_target})`
+    };
+  }
+  if (!snap.mpris_player && snap.manual_targets.length > 0) {
+    const label =
+      snap.manual_targets.length === 1
+        ? snap.manual_targets[0]
+        : `${snap.manual_targets.length} manual sources`;
+    return {
+      state: 'ready',
+      tooltip: `PipeWire Recorder · Ready (${label})`
     };
   }
   if (!snap.mpris_player) {
