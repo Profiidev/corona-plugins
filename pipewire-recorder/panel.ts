@@ -12,6 +12,7 @@ import {
 } from 'corona/base';
 import {
   Button,
+  Checkbox,
   Icon,
   Input,
   InputState,
@@ -31,13 +32,23 @@ import {
   setVolume
 } from 'corona/pipewire';
 import {
+  type BitExactBadge,
   type NodeState,
   type RecorderSnapshot,
   type TrackState,
+  bitExactBadge,
+  formatChannelSource,
   formatClock,
+  formatMultiStreamLayout,
+  formatNodeFormat,
+  formatSilenceWarning,
+  hasCapability,
   isLossy,
+  isMultiStreamLayout,
   linearToPercent,
-  percentToLinear
+  matchesPipeWireTarget,
+  percentToLinear,
+  toggleManualTarget
 } from './protocol.ts';
 import {
   enriching,
@@ -72,12 +83,19 @@ const LANGUAGES = [
   { id: 'de', label: 'Deutsch' }
 ];
 
+const MANUAL_LAYOUTS = [
+  { id: 'separate_channels', label: 'Separate channels' },
+  { id: 'multi_track', label: 'Multi-track (.mka)' },
+  { id: 'mix_down', label: 'Stereo mixdown' }
+];
+
 /** Live status, listening loopback volume, recent FLAC recordings, and stream selection. */
 export default class Panel extends View {
   declare private tab: number;
   declare private page: 'main' | 'settings';
   declare private playerInput: InputState;
   declare private targetInput: InputState;
+  declare private manualTitleInput: InputState;
   declare private bitrateInput: InputState;
   declare private recheckDaysInput: InputState;
   declare private graceInput: InputState;
@@ -93,6 +111,7 @@ export default class Panel extends View {
 
     this.playerInput = InputState('vlc', get('mprisPlayer'));
     this.targetInput = InputState('vlc', get('pipewireTarget'));
+    this.manualTitleInput = InputState('Optional title', '');
     const commitTarget = (_e: unknown, cx: Context): void => {
       // Saved as settings, so a change sticks while the recorder is offline too
       const mprisPlayer = this.playerInput.value().trim();
@@ -291,8 +310,39 @@ export default class Panel extends View {
         ? `Clamped by the codec to ${snap.bitrate_kbps} kbps`
         : 'Target bitrate of lossy formats';
     const isEnriching = enriching();
+    const qualityRows: Element[] = [];
+    if (running && hasCapability(snap, 'bit_exact')) {
+      qualityRows.push(
+        row(
+          theme,
+          'Strict bit-exact mode',
+          'Reject takes when resampled or bit depth is reduced',
+          new Switch('pwr-set-bit-exact-strict')
+            .size('small')
+            .checked(snap.bit_exact_strict)
+            .on_change((on, cx) =>
+              this.run('setBitExactStrict', { enabled: on }, cx)
+            )
+        )
+      );
+    }
+    if (running && hasCapability(snap, 'silence_detection')) {
+      qualityRows.push(
+        row(
+          theme,
+          'Silent stream detection',
+          'Discard silent automatic takes; warn in manual mode',
+          new Switch('pwr-set-silence-detection')
+            .size('small')
+            .checked(snap.silence_detection_enabled)
+            .on_change((on, cx) =>
+              this.run('setSilenceDetection', { enabled: on }, cx)
+            )
+        )
+      );
+    }
 
-    return [
+    const sections: Element[] = [
       section(
         theme,
         'Recording',
@@ -401,6 +451,9 @@ export default class Panel extends View {
           )
         ])
       ),
+      ...(qualityRows.length > 0
+        ? [section(theme, 'Capture quality', group(theme, qualityRows))]
+        : []),
       section(
         theme,
         'Metadata',
@@ -515,6 +568,8 @@ export default class Panel extends View {
         ])
       )
     ];
+
+    return sections;
   }
 
   private loopbackNode(snap: RecorderSnapshot | null): AudioNode | null {
@@ -561,7 +616,9 @@ export default class Panel extends View {
                       ? `Waiting for ${snap.mpris_player}`
                       : snap.pipewire_target
                         ? `Ready · ${snap.pipewire_target}`
-                        : 'No player selected';
+                        : snap.manual_targets.length > 0
+                          ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
+                          : 'No player selected';
 
     const dotColor = isRecording
       ? RECORDING_DOT
@@ -692,80 +749,201 @@ export default class Panel extends View {
   private trackCard(snap: RecorderSnapshot, theme: Theme): Element {
     const { track } = snap;
     const isManual = snap.manual_recording || track?.manual === true;
+    const quality = bitExactBadge(snap);
+    const supportsMultiStream = hasCapability(snap, 'multi_stream');
 
     if (isManual) {
       const manualTrack: TrackState = track ?? {
         album: 'Manual Recordings',
         artist: snap.pipewire_target || 'Manual',
+        bit_depth: 0,
+        bit_exact: 'unverified',
         captured_ms: 0,
+        channels: 0,
         duration_ms: 0,
+        layout: snap.manual_layout,
         manual: true,
         reason: null,
+        sample_rate: 0,
+        silent_ms: 0,
+        sources: [],
         status: 'recording',
+        stream_silent: false,
         title: 'Manual recording',
         track_id: ''
       };
-      return group(theme, [
-        v_flex()
+      const statusPills: Element[] = [];
+      if (quality) {
+        statusPills.push(qualityBadge(quality, theme));
+      }
+      if (manualTrack.stream_silent) {
+        statusPills.push(
+          silenceWarningPill(manualTrack.silent_ms, snap.language, theme)
+        );
+      }
+
+      const content = v_flex()
+        .gap_2()
+        .child(trackHeader(manualTrack, 'Manual recording', theme));
+
+      if (statusPills.length > 0) {
+        content.child(
+          h_flex().flex_wrap().items_center().gap_1p5().children(statusPills)
+        );
+      }
+
+      if (manualTrack.sources.length > 0) {
+        const sourcePills: Element[] = manualTrack.sources.map((src, idx) =>
+          div()
+            .id(`pwr-ch-src-${idx}`)
+            .px_1p5()
+            .py_0p5()
+            .rounded_md()
+            .bg(theme.muted)
+            .text_xs()
+            .font_family(theme.typography.mono)
+            .text_color(theme.foreground)
+            .child(formatChannelSource(src))
+        );
+        if (manualTrack.layout) {
+          sourcePills.push(
+            div()
+              .px_1p5()
+              .py_0p5()
+              .rounded_md()
+              .bg(theme.muted)
+              .text_xs()
+              .text_color(theme.muted_foreground)
+              .child(formatMultiStreamLayout(manualTrack.layout))
+          );
+        }
+        content.child(
+          h_flex().flex_wrap().items_center().gap_1p5().children(sourcePills)
+        );
+      }
+
+      content.child(
+        h_flex()
+          .items_center()
+          .justify_between()
           .gap_2()
-          .child(trackHeader(manualTrack, 'Manual recording', theme))
+          .child(
+            div()
+              .text_xs()
+              .font_family(theme.typography.mono)
+              .text_color(theme.muted_foreground)
+              .child(formatClock(manualTrack.captured_ms))
+          )
           .child(
             h_flex()
               .items_center()
-              .justify_between()
               .gap_2()
               .child(
-                div()
-                  .text_xs()
-                  .font_family(theme.typography.mono)
-                  .text_color(theme.muted_foreground)
-                  .child(formatClock(manualTrack.captured_ms))
+                new Button('pwr-manual-cancel')
+                  .cursor_pointer()
+                  .ghost()
+                  .size('small')
+                  .label('Discard')
+                  .loading(this.busy.has('cancelManualRecording'))
+                  .on_click((_e, cx) =>
+                    this.run('cancelManualRecording', null, cx)
+                  )
               )
               .child(
-                h_flex()
-                  .items_center()
-                  .gap_2()
-                  .child(
-                    new Button('pwr-manual-cancel')
-                      .cursor_pointer()
-                      .ghost()
-                      .size('small')
-                      .label('Discard')
-                      .loading(this.busy.has('cancelManualRecording'))
-                      .on_click((_e, cx) =>
-                        this.run('cancelManualRecording', null, cx)
-                      )
-                  )
-                  .child(
-                    new Button('pwr-manual-stop')
-                      .cursor_pointer()
-                      .danger()
-                      .size('small')
-                      .label('Stop & Save')
-                      .loading(this.busy.has('stopManualRecording'))
-                      .on_click((_e, cx) =>
-                        this.run('stopManualRecording', null, cx)
-                      )
+                new Button('pwr-manual-stop')
+                  .cursor_pointer()
+                  .danger()
+                  .size('small')
+                  .label('Stop & Save')
+                  .loading(this.busy.has('stopManualRecording'))
+                  .on_click((_e, cx) =>
+                    this.run('stopManualRecording', null, cx)
                   )
               )
           )
-      ]);
+      );
+
+      return group(theme, [content]);
     }
 
-    const manualStartRow = h_flex()
-      .items_center()
-      .justify_end()
-      .gap_2()
-      .child(
-        new Button('pwr-manual-start')
-          .cursor_pointer()
-          .outline()
-          .size('small')
-          .label('Record manually')
-          .disabled(!snap.pipewire_target)
-          .loading(this.busy.has('startManualRecording'))
-          .on_click((_e, cx) => this.run('startManualRecording', null, cx))
-      );
+    const canStartManual =
+      Boolean(snap.pipewire_target) ||
+      (supportsMultiStream && snap.manual_targets.length > 0);
+
+    const startManual = (cx: Context): void => {
+      if (!supportsMultiStream) {
+        this.run('startManualRecording', null, cx);
+        return;
+      }
+      const args: Record<string, Value> = {
+        layout: snap.manual_layout
+      };
+      if (snap.manual_targets.length > 0) {
+        args.targets = snap.manual_targets;
+      }
+      const title = this.manualTitleInput.value().trim();
+      if (title) {
+        args.title = title;
+        this.manualTitleInput.set_value('');
+      }
+      this.run('startManualRecording', args, cx);
+    };
+
+    const manualStartButton = new Button('pwr-manual-start')
+      .cursor_pointer()
+      .outline()
+      .size('small')
+      .label('Record manually')
+      .disabled(!canStartManual)
+      .loading(this.busy.has('startManualRecording'))
+      .on_click((_e, cx) => startManual(cx));
+
+    const manualStartRow: Element = supportsMultiStream
+      ? v_flex()
+          .gap_2()
+          .when(snap.manual_targets.length > 0, (el) =>
+            el.child(
+              div()
+                .text_xs()
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .child(
+                  `Manual sources (${snap.manual_targets.length}): ${snap.manual_targets.join(', ')}`
+                )
+            )
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap_2()
+              .child(
+                new Select(
+                  'pwr-manual-layout',
+                  () => MANUAL_LAYOUTS,
+                  (r) => div().child(r.label),
+                  (id, cx) => {
+                    if (isMultiStreamLayout(id)) {
+                      this.run(
+                        'setManualTargets',
+                        { layout: id, targets: snap.manual_targets },
+                        cx
+                      );
+                    }
+                  }
+                )
+                  .w_40()
+                  .value(snap.manual_layout)
+              )
+              .child(new Input(this.manualTitleInput).flex_1().min_w_0())
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .justify_end()
+              .gap_2()
+              .child(manualStartButton)
+          )
+      : h_flex().items_center().justify_end().gap_2().child(manualStartButton);
 
     if (!track) {
       return group(theme, [
@@ -782,12 +960,14 @@ export default class Panel extends View {
                   ? `Waiting for ${snap.mpris_player}`
                   : snap.pipewire_target
                     ? `Ready · ${snap.pipewire_target}`
-                    : 'No player selected',
+                    : snap.manual_targets.length > 0
+                      ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
+                      : 'No player selected',
               snap.player
                 ? `Player status: ${snap.player.status}`
                 : snap.mpris_player
                   ? 'Start playback to record automatically'
-                  : snap.pipewire_target
+                  : canStartManual
                     ? 'Start a manual recording below'
                     : 'Choose a stream or device on the Streams tab'
             )
@@ -804,42 +984,53 @@ export default class Panel extends View {
           )
         : 0;
 
-    const rows: Element[] = [
+    const trackContent = v_flex()
+      .gap_2()
+      .child(trackHeader(track, 'Unknown title', theme));
+
+    if (quality) {
+      trackContent.child(
+        h_flex()
+          .flex_wrap()
+          .items_center()
+          .gap_1p5()
+          .child(qualityBadge(quality, theme))
+      );
+    }
+
+    trackContent.child(
       v_flex()
-        .gap_2()
-        .child(trackHeader(track, 'Unknown title', theme))
+        .gap_1()
         .child(
-          v_flex()
-            .gap_1()
+          div()
+            .h_1p5()
+            .w_full()
+            .rounded_full()
+            .bg(theme.muted)
             .child(
               div()
-                .h_1p5()
-                .w_full()
+                .h_full()
+                .w(`${pct}%`)
                 .rounded_full()
-                .bg(theme.muted)
-                .child(
-                  div()
-                    .h_full()
-                    .w(`${pct}%`)
-                    .rounded_full()
-                    .bg(
-                      track.status === 'recording'
-                        ? RECORDING_DOT
-                        : theme.muted_foreground
-                    )
+                .bg(
+                  track.status === 'recording'
+                    ? RECORDING_DOT
+                    : theme.muted_foreground
                 )
             )
-            .child(
-              h_flex()
-                .justify_between()
-                .text_xs()
-                .font_family(theme.typography.mono)
-                .text_color(theme.muted_foreground)
-                .child(formatClock(track.captured_ms))
-                .child(formatClock(track.duration_ms))
-            )
         )
-    ];
+        .child(
+          h_flex()
+            .justify_between()
+            .text_xs()
+            .font_family(theme.typography.mono)
+            .text_color(theme.muted_foreground)
+            .child(formatClock(track.captured_ms))
+            .child(formatClock(track.duration_ms))
+        )
+    );
+
+    const rows: Element[] = [trackContent];
 
     if (track.reason) {
       rows.push(
@@ -1010,17 +1201,26 @@ export default class Panel extends View {
     const info = streams();
     const players = info?.mpris_players ?? [];
     const nodes = info?.pipewire_nodes ?? [];
+    const supportsMultiStream = hasCapability(snap, 'multi_stream');
 
     const parts: Element[] = [
       h_flex()
         .items_center()
         .justify_between()
+        .gap_2()
         .px_0p5()
         .child(
           div()
+            .flex_1()
+            .min_w_0()
             .text_xs()
+            .truncate()
             .text_color(theme.muted_foreground)
-            .child('Click a player to switch target')
+            .child(
+              supportsMultiStream
+                ? 'Click to set target · Check boxes for manual multi-stream'
+                : 'Click a player to switch target'
+            )
         )
         .child(
           new Button('pwr-streams-refresh')
@@ -1032,6 +1232,38 @@ export default class Panel extends View {
             .on_click((_e, cx) => this.run('refreshStreams', null, cx))
         )
     ];
+
+    if (supportsMultiStream && snap.manual_targets.length > 0) {
+      parts.push(
+        group(theme, [
+          h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+              text(
+                theme,
+                `Manual capture sources (${snap.manual_targets.length})`,
+                snap.manual_targets.join(', ')
+              )
+            )
+            .child(
+              new Button('pwr-manual-targets-clear')
+                .cursor_pointer()
+                .ghost()
+                .size('small')
+                .label('Clear')
+                .loading(this.busy.has('setManualTargets'))
+                .on_click((_e, cx) =>
+                  this.run(
+                    'setManualTargets',
+                    { layout: snap.manual_layout, targets: [] },
+                    cx
+                  )
+                )
+            )
+        ])
+      );
+    }
 
     parts.push(
       section(
@@ -1115,47 +1347,93 @@ export default class Panel extends View {
                     ? '100%'
                     : `${linearToPercent(n.volume)}%`;
                 const selected = matchesPipeWireTarget(snap.pipewire_target, n);
+                const formatLine = formatNodeFormat(n);
+                const inManual =
+                  supportsMultiStream &&
+                  snap.manual_targets.some((t) => matchesPipeWireTarget(t, n));
+                const selectNode = (_e: unknown, cx: Context): void => {
+                  if (isDevice) {
+                    this.run(
+                      'setTarget',
+                      {
+                        mprisPlayer: '',
+                        pipewireTarget: n.node_name || String(n.serial)
+                      },
+                      cx
+                    );
+                  } else {
+                    const target =
+                      n.app_name ||
+                      n.node_name ||
+                      n.binary_name ||
+                      String(n.serial);
+                    const keepMpris = mprisMatchesNode(snap.mpris_player, n)
+                      ? snap.mpris_player
+                      : '';
+                    this.run(
+                      'setTarget',
+                      {
+                        mprisPlayer: keepMpris,
+                        pipewireTarget: target
+                      },
+                      cx
+                    );
+                  }
+                };
+
+                const details = v_flex()
+                  .id(`${idPrefix}-pick-${idx}`)
+                  .flex_1()
+                  .min_w_0()
+                  .cursor_pointer()
+                  .on_click(selectNode)
+                  .child(div().text_sm().font_medium().truncate().child(label))
+                  .child(
+                    div()
+                      .text_xs()
+                      .truncate()
+                      .text_color(theme.muted_foreground)
+                      .child(
+                        `serial ${n.serial} · ${n.binary_name || n.node_name}`
+                      )
+                  )
+                  .when(formatLine !== null, (el) =>
+                    el.child(
+                      div()
+                        .text_xs()
+                        .font_family(theme.typography.mono)
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(formatLine ?? '')
+                    )
+                  );
+
                 return h_flex()
                   .id(`${idPrefix}-${idx}`)
                   .items_center()
                   .gap_2()
-                  .cursor_pointer()
-                  .on_click((_e, cx) => {
-                    if (isDevice) {
-                      this.run(
-                        'setTarget',
-                        {
-                          mprisPlayer: '',
-                          pipewireTarget: n.node_name || String(n.serial)
-                        },
-                        cx
-                      );
-                    } else {
-                      const target =
-                        n.app_name ||
-                        n.node_name ||
-                        n.binary_name ||
-                        String(n.serial);
-                      const keepMpris = mprisMatchesNode(snap.mpris_player, n)
-                        ? snap.mpris_player
-                        : '';
-                      this.run(
-                        'setTarget',
-                        {
-                          mprisPlayer: keepMpris,
-                          pipewireTarget: target
-                        },
-                        cx
-                      );
-                    }
-                  })
-                  .child(
-                    text(
-                      theme,
-                      label,
-                      `serial ${n.serial} · ${n.binary_name || n.node_name}`
+                  .when(supportsMultiStream, (el) =>
+                    el.child(
+                      new Checkbox(`${idPrefix}-manual-${idx}`)
+                        .size('small')
+                        .checked(inManual)
+                        .tooltip('Include in manual multi-stream capture')
+                        .on_change((checked, cx) => {
+                          const next = toggleManualTarget(
+                            snap.manual_targets,
+                            n,
+                            isDevice,
+                            checked
+                          );
+                          this.run(
+                            'setManualTargets',
+                            { layout: snap.manual_layout, targets: next },
+                            cx
+                          );
+                        })
                     )
                   )
+                  .child(details)
                   .child(
                     div()
                       .flex_none()
@@ -1222,20 +1500,6 @@ export default class Panel extends View {
   }
 }
 
-function matchesPipeWireTarget(target: string, node: NodeState): boolean {
-  const needle = target.trim().toLowerCase();
-  if (!needle) {
-    return false;
-  }
-  return (
-    String(node.serial) === needle ||
-    String(node.id) === needle ||
-    node.node_name.toLowerCase() === needle ||
-    node.app_name.toLowerCase() === needle ||
-    node.binary_name.toLowerCase() === needle
-  );
-}
-
 function mprisMatchesNode(mprisPlayer: string, node: NodeState): boolean {
   const player = mprisPlayer.trim().toLowerCase();
   if (!player) {
@@ -1247,6 +1511,65 @@ function mprisMatchesNode(mprisPlayer: string, node: NodeState): boolean {
       f.length > 0 && (f === player || f.includes(player) || player.includes(f))
     );
   });
+}
+
+function qualityBadge(badge: BitExactBadge, theme: Theme): Element {
+  const color =
+    badge.tone === 'ok'
+      ? ONLINE_DOT
+      : badge.tone === 'warn'
+        ? WARNING_DOT
+        : badge.tone === 'error'
+          ? RECORDING_DOT
+          : theme.muted_foreground;
+  const bg = badge.tone === 'muted' ? theme.muted : tintedBg(color, 0.16);
+  return div()
+    .id('pwr-bit-exact-badge')
+    .flex_none()
+    .px_1p5()
+    .py_0p5()
+    .rounded_md()
+    .bg(bg)
+    .text_xs()
+    .font_medium()
+    .text_color(color)
+    .tooltip(badge.tooltip)
+    .child(badge.label);
+}
+
+function silenceWarningPill(
+  silentMs: number,
+  language: string,
+  theme: Theme
+): Element {
+  const isGerman = language.toLowerCase().startsWith('de');
+  return div()
+    .id('pwr-silence-warning')
+    .flex_none()
+    .px_1p5()
+    .py_0p5()
+    .rounded_md()
+    .bg(tintedBg(WARNING_DOT, 0.18))
+    .text_xs()
+    .font_medium()
+    .text_color(WARNING_DOT)
+    .tooltip(
+      isGerman
+        ? 'Kein hörbares Audiosignal auf der gewählten Quelle erkannt.'
+        : 'No audible signal detected on the selected capture source.'
+    )
+    .child(
+      h_flex()
+        .items_center()
+        .gap_1()
+        .child(dot(WARNING_DOT))
+        .child(
+          div()
+            .text_color(WARNING_DOT)
+            .font_family(theme.typography.sans)
+            .child(formatSilenceWarning(silentMs, language))
+        )
+    );
 }
 
 function trackHeader(
