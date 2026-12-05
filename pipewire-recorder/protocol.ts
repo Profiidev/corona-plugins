@@ -839,6 +839,138 @@ export function toggleManualTarget(
   return [...current, manualTargetId(node, isDevice)];
 }
 
+export type TargetPair = {
+  mpris_player: string;
+  pipewire_target: string;
+};
+
+export type TargetSettingKey = 'mprisPlayer' | 'pipewireTarget';
+
+export type TargetSyncDeps = {
+  getDaemonTarget: () => TargetPair | null;
+  getSetting: (key: TargetSettingKey) => string;
+  isRunning: () => boolean;
+  onError?: (error: unknown) => void;
+  schedule?: (fn: () => void) => void;
+  send: (target: TargetPair) => Promise<void>;
+  setSetting: (key: TargetSettingKey, value: string) => void;
+};
+
+export type TargetSync = {
+  getDesiredTarget: () => TargetPair;
+  onSettingChange: (key: TargetSettingKey, value: string) => void;
+  onSnapshot: (target: TargetPair) => void;
+  resetDaemon: () => void;
+  setTarget: (mprisPlayer: string, pipewireTarget: string) => void;
+};
+
+export function sameTarget(a: TargetPair, b: TargetPair): boolean {
+  return (
+    a.mpris_player === b.mpris_player && a.pipewire_target === b.pipewire_target
+  );
+}
+
+/**
+ * Coalesces paired `mprisPlayer` + `pipewireTarget` setting writes into a single
+ * atomic `set_target` IPC command, suppressing intermediate echoes from
+ * back-to-back `set()` calls and skipping redundant sends when the daemon is
+ * already on (or transitioning to) the same target.
+ */
+export function createTargetSync(deps: TargetSyncDeps): TargetSync {
+  const pendingEchoes: Record<TargetSettingKey, string[]> = {
+    mprisPlayer: [],
+    pipewireTarget: []
+  };
+  let pendingTarget: TargetPair | null = null;
+  let scheduled = false;
+
+  const schedule = deps.schedule ?? queueMicrotask;
+
+  function readDesired(): TargetPair {
+    const mpris =
+      pendingEchoes.mprisPlayer.at(-1) ?? deps.getSetting('mprisPlayer');
+    const target =
+      pendingEchoes.pipewireTarget.at(-1) ?? deps.getSetting('pipewireTarget');
+    return {
+      mpris_player: mpris.trim(),
+      pipewire_target: target.trim()
+    };
+  }
+
+  async function flush(): Promise<void> {
+    if (!deps.isRunning()) {
+      return;
+    }
+    const next = readDesired();
+    const active = pendingTarget ?? deps.getDaemonTarget();
+    if (active && sameTarget(active, next)) {
+      return;
+    }
+    pendingTarget = next;
+    try {
+      await deps.send(next);
+    } catch (error) {
+      if (pendingTarget && sameTarget(pendingTarget, next)) {
+        pendingTarget = null;
+      }
+      deps.onError?.(error);
+    }
+  }
+
+  function scheduleFlush(): void {
+    if (scheduled) {
+      return;
+    }
+    scheduled = true;
+    schedule(() => {
+      scheduled = false;
+      void flush();
+    });
+  }
+
+  function writeSetting(key: TargetSettingKey, value: string): void {
+    const queue = pendingEchoes[key];
+    const currentValue = queue.at(-1) ?? deps.getSetting(key);
+    if (currentValue === value) {
+      return;
+    }
+    queue.push(value);
+    try {
+      deps.setSetting(key, value);
+    } catch (error) {
+      queue.pop();
+      throw error;
+    }
+  }
+
+  return {
+    getDesiredTarget: readDesired,
+    onSettingChange(key, value) {
+      const queue = pendingEchoes[key];
+      const idx = queue.indexOf(value);
+      if (idx !== -1) {
+        queue.splice(0, idx + 1);
+        return;
+      }
+      queue.length = 0;
+      scheduleFlush();
+    },
+    onSnapshot(target) {
+      if (pendingTarget && sameTarget(pendingTarget, target)) {
+        pendingTarget = null;
+      }
+    },
+    resetDaemon() {
+      pendingTarget = null;
+    },
+    setTarget(mprisPlayer, pipewireTarget) {
+      writeSetting('mprisPlayer', mprisPlayer);
+      writeSetting('pipewireTarget', pipewireTarget);
+      scheduleFlush();
+    }
+  };
+}
+
 /** Converts PipeWire linear channel volume (`0..1`) to cubic UI slider percent (`0..100`), matching Corona's audio mixer & wpctl. */
 export function linearToPercent(linear: number): number {
   const clamped = Math.max(0, Math.min(1, linear));

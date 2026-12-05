@@ -19,6 +19,7 @@ import {
   type RecorderSnapshot,
   applyEvent,
   buildManualCommand,
+  createTargetSync,
   formatClock,
   formatMultiStreamLayout,
   hasCapability,
@@ -50,7 +51,34 @@ let enrichChild: ChildProcess | null = null;
 let restartRequested = false;
 // The recorder keeps its bitrate in its own config; the first snapshot of each run is checked against the setting
 let bitrateSynced = false;
+let outputFormatSyncScheduled = false;
+let enrichmentProvidersSyncScheduled = false;
 let wakeRunner: () => void = () => {};
+
+const targetSync = createTargetSync({
+  getDaemonTarget: () =>
+    current.daemon === 'running'
+      ? {
+          mpris_player: current.mpris_player,
+          pipewire_target: current.pipewire_target
+        }
+      : null,
+  getSetting: (key) => get(key),
+  isRunning: () => child !== null,
+  onError: (error) => {
+    console.warn(`pipewire-recorder: applying target: ${message(error)}`);
+  },
+  send: async (target) => {
+    await sendCommand({
+      cmd: 'set_target',
+      mpris_player: target.mpris_player,
+      pipewire_target: target.pipewire_target
+    });
+  },
+  setSetting: (key, value) => {
+    set(key, value);
+  }
+});
 
 async function nextWake(): Promise<void> {
   return new Promise((resolve) => {
@@ -235,15 +263,22 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       ? 'Silent stream detection enabled'
       : 'Silent stream detection disabled';
   },
-  setTarget: async ({ mprisPlayer, pipewireTarget }) => {
+  setTarget: async ({ allowEmpty, mprisPlayer, pipewireTarget, silent }) => {
     const player = String(mprisPlayer ?? '').trim();
     const target = String(pipewireTarget ?? '').trim();
-    if (!target) {
+    if (!target && allowEmpty !== true) {
       throw new Error('PipeWire target must not be empty');
     }
-    set('mprisPlayer', player);
-    set('pipewireTarget', target);
-    return player ? `Target: ${player} / ${target}` : `Target: ${target}`;
+    targetSync.setTarget(player, target);
+    if (silent === true) {
+      return null;
+    }
+    if (!player && !target) {
+      return 'Target cleared';
+    }
+    return player && target
+      ? `Target: ${player} / ${target}`
+      : `Target: ${player || target}`;
   },
   setVirtualSink: async ({ enabled }) => {
     const on = enabled === true;
@@ -316,6 +351,7 @@ export default async function main(cx: Context): Promise<void> {
 
 function readInitialSnapshot(): RecorderSnapshot {
   const language = get('language');
+  const target = targetSync.getDesiredTarget();
   return initialSnapshot({
     bitrate_kbps: get('bitrateKbps'),
     deezer_itunes: get('enrichFallback'),
@@ -323,11 +359,11 @@ function readInitialSnapshot(): RecorderSnapshot {
     enrichment_enabled: get('enrichment'),
     language: language === 'auto' ? 'en' : language,
     lrclib: get('enrichLyrics'),
-    mpris_player: get('mprisPlayer').trim(),
+    mpris_player: target.mpris_player,
     musicbrainz: get('enrichMusicbrainz'),
     output_dir: get('outputDir') || '~/Music/Recordings',
     output_format: get('outputFormat'),
-    pipewire_target: get('pipewireTarget').trim(),
+    pipewire_target: target.pipewire_target,
     recording_enabled: get('autoStart'),
     track_end_grace_ms: Math.max(0, Math.round(get('trackEndGraceMs'))),
     virtual_sink: get('virtualSink')
@@ -357,8 +393,8 @@ async function answer({ id, method, args }: Call): Promise<void> {
 function globalArgs(): string[] {
   const args: string[] = [];
   const outputDir = get('outputDir').trim();
-  const mprisPlayer = get('mprisPlayer').trim();
-  const pipewireTarget = get('pipewireTarget').trim();
+  const { mpris_player: mprisPlayer, pipewire_target: pipewireTarget } =
+    targetSync.getDesiredTarget();
   const virtualSink = get('virtualSink');
   const enforceUnity = get('enforceUnityVolume');
   const language = get('language');
@@ -423,6 +459,47 @@ async function sendOutputFormat(): Promise<void> {
   });
 }
 
+function scheduleOutputFormatSync(): void {
+  if (outputFormatSyncScheduled) {
+    return;
+  }
+  outputFormatSyncScheduled = true;
+  queueMicrotask(() => {
+    outputFormatSyncScheduled = false;
+    if (!child) {
+      return;
+    }
+    void sendOutputFormat().catch((error: unknown) => {
+      console.warn(
+        `pipewire-recorder: applying output format: ${message(error)}`
+      );
+    });
+  });
+}
+
+function scheduleEnrichmentProvidersSync(): void {
+  if (enrichmentProvidersSyncScheduled) {
+    return;
+  }
+  enrichmentProvidersSyncScheduled = true;
+  queueMicrotask(() => {
+    enrichmentProvidersSyncScheduled = false;
+    if (!child) {
+      return;
+    }
+    void sendCommand({
+      cmd: 'set_enrichment_providers',
+      deezer_itunes: get('enrichFallback'),
+      lrclib: get('enrichLyrics'),
+      musicbrainz: get('enrichMusicbrainz')
+    }).catch((error: unknown) => {
+      console.warn(
+        `pipewire-recorder: applying enrichment providers: ${message(error)}`
+      );
+    });
+  });
+}
+
 async function applySettingChange(key: string, value: Value): Promise<void> {
   try {
     switch (key) {
@@ -433,17 +510,12 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
       case 'enrichMusicbrainz':
       case 'enrichLyrics':
       case 'enrichFallback': {
-        await sendCommand({
-          cmd: 'set_enrichment_providers',
-          deezer_itunes: get('enrichFallback'),
-          lrclib: get('enrichLyrics'),
-          musicbrainz: get('enrichMusicbrainz')
-        });
+        scheduleEnrichmentProvidersSync();
         break;
       }
       case 'outputFormat':
       case 'bitrateKbps': {
-        await sendOutputFormat();
+        scheduleOutputFormatSync();
         break;
       }
       case 'virtualSink': {
@@ -462,11 +534,7 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
       }
       case 'mprisPlayer':
       case 'pipewireTarget': {
-        await sendCommand({
-          cmd: 'set_target',
-          mpris_player: get('mprisPlayer').trim(),
-          pipewire_target: get('pipewireTarget').trim()
-        });
+        targetSync.onSettingChange(key, String(value));
         break;
       }
       case 'outputDir': {
@@ -507,6 +575,7 @@ async function runSupervisor(cx: Context): Promise<void> {
   while (true) {
     restartRequested = false;
     bitrateSynced = false;
+    targetSync.resetDaemon();
     const wake = nextWake();
     publish({
       ...current,
@@ -551,6 +620,7 @@ async function runSupervisor(cx: Context): Promise<void> {
       const status = await proc.wait();
       if (child === proc) {
         child = null;
+        targetSync.resetDaemon();
       }
 
       if (restartRequested) {
@@ -572,6 +642,7 @@ async function runSupervisor(cx: Context): Promise<void> {
       setState('msg', `✗ ${detail}`);
     } catch (error) {
       child = null;
+      targetSync.resetDaemon();
       const detail = message(error);
       publish({
         ...current,
@@ -596,6 +667,10 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
 
   switch (event.type) {
     case 'snapshot': {
+      targetSync.onSnapshot({
+        mpris_player: event.mpris_player,
+        pipewire_target: event.pipewire_target
+      });
       if (!bitrateSynced) {
         bitrateSynced = true;
         if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
@@ -635,6 +710,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       break;
     }
     case 'error': {
+      targetSync.resetDaemon();
       setState('msg', `✗ ${event.message}`);
       break;
     }

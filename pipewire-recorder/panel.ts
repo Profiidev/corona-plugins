@@ -107,11 +107,20 @@ export default class Panel extends View {
     this.targetInput = InputState('vlc', get('pipewireTarget'));
     this.manualTitleInput = InputState('Optional title', '');
     const commitTarget = (_e: unknown, cx: Context): void => {
-      // Saved as settings, so a change sticks while the recorder is offline too
+      // Saved atomically as settings, so a change sticks while offline without splitting `set_target`
       const mprisPlayer = this.playerInput.value().trim();
       const pipewireTarget = this.targetInput.value().trim();
-      this.setSetting('mprisPlayer', mprisPlayer, cx);
-      this.setSetting('pipewireTarget', pipewireTarget, cx);
+      if (
+        mprisPlayer === get('mprisPlayer') &&
+        pipewireTarget === get('pipewireTarget')
+      ) {
+        return;
+      }
+      this.run(
+        'setTarget',
+        { allowEmpty: true, mprisPlayer, pipewireTarget, silent: true },
+        cx
+      );
     };
     for (const input of [this.playerInput, this.targetInput]) {
       input.on('submit', commitTarget);

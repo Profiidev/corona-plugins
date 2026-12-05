@@ -1,9 +1,12 @@
 // Run with `node pipewire-recorder/protocol.test.ts`; throws on the first mismatch.
 import {
   type NodeState,
+  type TargetPair,
+  type TargetSettingKey,
   applyEvent,
   bitExactBadge,
   buildManualCommand,
+  createTargetSync,
   formatChannelRange,
   formatChannelSource,
   formatChannelSources,
@@ -725,3 +728,239 @@ if (verified) {
   snap = applyEvent(snap, verified);
 }
 check('index verified count', snap.index_count, 10);
+
+// Target sync coalescing, echo suppression, and deduplication tests
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+// 1. Synchronous set() + synchronous onChange() emits a single atomic set_target
+{
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  let daemonTarget: TargetPair | null = {
+    mpris_player: 'spotify',
+    pipewire_target: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => daemonTarget,
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: (key, value) => {
+      store[key] = value;
+      sync.onSettingChange(key, value);
+    }
+  });
+
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+
+  checkJson('sync onChange emits single atomic set_target', sent, [
+    { mpris_player: 'vlc', pipewire_target: 'vlc' }
+  ]);
+
+  // Snapshot arrives confirming vlc; clicking vlc again is a no-op
+  daemonTarget = { mpris_player: 'vlc', pipewire_target: 'vlc' };
+  sync.onSnapshot(daemonTarget);
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  check(
+    'redundant setTarget skipped when daemon already matches',
+    sent.length,
+    1
+  );
+}
+
+// 2. Async set() + separate-macrotask onChange() (Corona host write model)
+{
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  const pendingWrites: { key: TargetSettingKey; value: string }[] = [];
+  let daemonTarget: TargetPair | null = {
+    mpris_player: 'spotify',
+    pipewire_target: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => daemonTarget,
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: (key, value) => {
+      pendingWrites.push({ key, value });
+    }
+  });
+
+  sync.setTarget('vlc', 'vlc');
+  checkJson(
+    'getDesiredTarget reflects pending writes before set lands',
+    sync.getDesiredTarget(),
+    {
+      mpris_player: 'vlc',
+      pipewire_target: 'vlc'
+    }
+  );
+  await flushMicrotasks();
+  checkJson('async set emits single atomic set_target immediately', sent, [
+    { mpris_player: 'vlc', pipewire_target: 'vlc' }
+  ]);
+
+  // Deliver write #1 (mprisPlayer='vlc' while pipewireTarget is still 'spotify')
+  const first = pendingWrites.shift();
+  if (!first) {
+    throw new Error('expected first pending write');
+  }
+  store[first.key] = first.value;
+  sync.onSettingChange(first.key, first.value);
+  await flushMicrotasks();
+  check(
+    'first async echo does not emit intermediate vlc/spotify',
+    sent.length,
+    1
+  );
+
+  // Deliver write #2 (pipewireTarget='vlc')
+  const second = pendingWrites.shift();
+  if (!second) {
+    throw new Error('expected second pending write');
+  }
+  store[second.key] = second.value;
+  sync.onSettingChange(second.key, second.value);
+  await flushMicrotasks();
+  check('second async echo does not emit duplicate vlc/vlc', sent.length, 1);
+
+  // Rapid switch back to spotify BEFORE snapshot catches up (daemonTarget still spotify, pendingTarget is vlc)
+  sync.setTarget('spotify', 'spotify');
+  await flushMicrotasks();
+  checkJson(
+    'switch back before snapshot is not suppressed by stale daemon snapshot',
+    sent,
+    [
+      { mpris_player: 'vlc', pipewire_target: 'vlc' },
+      { mpris_player: 'spotify', pipewire_target: 'spotify' }
+    ]
+  );
+
+  // Out-of-order snapshot for vlc must not clear pendingTarget=spotify
+  daemonTarget = { mpris_player: 'vlc', pipewire_target: 'vlc' };
+  sync.onSnapshot(daemonTarget);
+  sync.setTarget('spotify', 'spotify');
+  await flushMicrotasks();
+  check('duplicate spotify while in-flight is skipped', sent.length, 2);
+
+  // Drain pending spotify echoes, then apply an external Corona Settings UI edit
+  for (const write of pendingWrites.splice(0)) {
+    store[write.key] = write.value;
+    sync.onSettingChange(write.key, write.value);
+  }
+  daemonTarget = { mpris_player: 'spotify', pipewire_target: 'spotify' };
+  sync.onSnapshot(daemonTarget);
+
+  store.mprisPlayer = 'firefox';
+  sync.onSettingChange('mprisPlayer', 'firefox');
+  await flushMicrotasks();
+  checkJson('external Corona Settings edit still applies', sent.at(-1), {
+    mpris_player: 'firefox',
+    pipewire_target: 'spotify'
+  });
+}
+
+// 3. Back-to-back external onSettingChange in same turn coalesces into one set_target
+{
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+  const sync = createTargetSync({
+    getDaemonTarget: () => ({
+      mpris_player: 'spotify',
+      pipewire_target: 'spotify'
+    }),
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: (key, value) => {
+      store[key] = value;
+    }
+  });
+
+  store.mprisPlayer = 'mpv';
+  sync.onSettingChange('mprisPlayer', 'mpv');
+  store.pipewireTarget = 'mpv';
+  sync.onSettingChange('pipewireTarget', 'mpv');
+  await flushMicrotasks();
+
+  checkJson(
+    'back-to-back external onChange coalesces into one set_target',
+    sent,
+    [{ mpris_player: 'mpv', pipewire_target: 'mpv' }]
+  );
+}
+
+// 4. Offline daemon persists settings without sending; failed send clears pendingTarget for retry
+{
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  let running = false;
+  let shouldFail = true;
+  const sent: TargetPair[] = [];
+  const errors: unknown[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => null,
+    getSetting: (key) => store[key],
+    isRunning: () => running,
+    onError: (err) => {
+      errors.push(err);
+    },
+    send: async (target) => {
+      if (shouldFail) {
+        throw new Error('broken pipe');
+      }
+      sent.push(target);
+    },
+    setSetting: (key, value) => {
+      store[key] = value;
+    }
+  });
+
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  check('offline setTarget persists mprisPlayer', store.mprisPlayer, 'vlc');
+  check(
+    'offline setTarget persists pipewireTarget',
+    store.pipewireTarget,
+    'vlc'
+  );
+  check('offline setTarget sends no IPC', sent.length, 0);
+
+  running = true;
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  check('failed send reports error', errors.length, 1);
+
+  shouldFail = false;
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  checkJson('retry after send failure succeeds', sent, [
+    { mpris_player: 'vlc', pipewire_target: 'vlc' }
+  ]);
+}
