@@ -914,7 +914,32 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 // 4. Offline daemon persists settings without sending; failed send clears pendingTarget for retry
+function createFakeTimers(): {
+  activeCount: () => number;
+  fireAll: () => void;
+  startTimer: (fn: () => void, ms: number) => () => void;
+} {
+  const active = new Set<() => void>();
+  return {
+    activeCount: () => active.size,
+    fireAll: () => {
+      const callbacks = [...active];
+      active.clear();
+      for (const fn of callbacks) {
+        fn();
+      }
+    },
+    startTimer: (fn) => {
+      active.add(fn);
+      return () => {
+        active.delete(fn);
+      };
+    }
+  };
+}
+
 {
+  const timers = createFakeTimers();
   const store: Record<TargetSettingKey, string> = {
     mprisPlayer: 'spotify',
     pipewireTarget: 'spotify'
@@ -939,7 +964,8 @@ async function flushMicrotasks(): Promise<void> {
     },
     setSetting: (key, value) => {
       store[key] = value;
-    }
+    },
+    startTimer: timers.startTimer
   });
 
   sync.setTarget('vlc', 'vlc');
@@ -963,4 +989,222 @@ async function flushMicrotasks(): Promise<void> {
   checkJson('retry after send failure succeeds', sent, [
     { mpris_player: 'vlc', pipewire_target: 'vlc' }
   ]);
+}
+
+// 5. A -> B -> A where host coalesces writes and emits 0 echoes: timer expiry reconciles & external edit applies
+{
+  const timers = createFakeTimers();
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  let daemonTarget: TargetPair | null = {
+    mpris_player: 'spotify',
+    pipewire_target: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => daemonTarget,
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: () => {
+      // Host coalesces spotify -> vlc -> spotify as a no-op and emits 0 echoes
+    },
+    startTimer: timers.startTimer
+  });
+
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  sync.setTarget('spotify', 'spotify');
+  await flushMicrotasks();
+  daemonTarget = { mpris_player: 'spotify', pipewire_target: 'spotify' };
+  sync.onSnapshot(daemonTarget);
+
+  check('echo timers armed for both keys', timers.activeCount(), 2);
+  timers.fireAll();
+  check('echo timers cleared after expiry', timers.activeCount(), 0);
+  checkJson(
+    'getDesiredTarget matches getSetting after A->B->A expiry',
+    sync.getDesiredTarget(),
+    { mpris_player: 'spotify', pipewire_target: 'spotify' }
+  );
+
+  // Subsequent external Settings UI edit to 'vlc' must NOT be swallowed by stale echoes
+  store.mprisPlayer = 'vlc';
+  sync.onSettingChange('mprisPlayer', 'vlc');
+  store.pipewireTarget = 'vlc';
+  sync.onSettingChange('pipewireTarget', 'vlc');
+  await flushMicrotasks();
+  checkJson(
+    'external edit to vlc delivered after A->B->A 0-echo expiry',
+    sent.at(-1),
+    { mpris_player: 'vlc', pipewire_target: 'vlc' }
+  );
+}
+
+// 6. A -> B -> A where host only echoes 'vlc' (drops 'spotify'): timer expiry clears remaining stale echo
+{
+  const timers = createFakeTimers();
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  let daemonTarget: TargetPair | null = {
+    mpris_player: 'spotify',
+    pipewire_target: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => daemonTarget,
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: () => {},
+    startTimer: timers.startTimer
+  });
+
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  sync.setTarget('spotify', 'spotify');
+  await flushMicrotasks();
+  daemonTarget = { mpris_player: 'spotify', pipewire_target: 'spotify' };
+  sync.onSnapshot(daemonTarget);
+
+  // Only the intermediate 'vlc' echo arrives; 'spotify' echo is suppressed by host
+  sync.onSettingChange('mprisPlayer', 'vlc');
+  sync.onSettingChange('pipewireTarget', 'vlc');
+  await flushMicrotasks();
+  check('partial vlc echo did not trigger extra send', sent.length, 2);
+  check(
+    'timers still armed for remaining spotify echoes',
+    timers.activeCount(),
+    2
+  );
+
+  timers.fireAll();
+  checkJson(
+    'getDesiredTarget reconciles to store after partial-echo expiry',
+    sync.getDesiredTarget(),
+    { mpris_player: 'spotify', pipewire_target: 'spotify' }
+  );
+
+  store.mprisPlayer = 'vlc';
+  sync.onSettingChange('mprisPlayer', 'vlc');
+  await flushMicrotasks();
+  checkJson(
+    'external edit to vlc delivered after partial-echo expiry',
+    sent.at(-1),
+    { mpris_player: 'vlc', pipewire_target: 'spotify' }
+  );
+}
+
+// 7. No-echo setSetting followed by expiry + external edit
+{
+  const timers = createFakeTimers();
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  let daemonTarget: TargetPair | null = {
+    mpris_player: 'spotify',
+    pipewire_target: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => daemonTarget,
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: () => {
+      // Write dropped / no echo emitted, store stays 'spotify'
+    },
+    startTimer: timers.startTimer
+  });
+
+  sync.setTarget('vlc', 'vlc');
+  await flushMicrotasks();
+  daemonTarget = { mpris_player: 'vlc', pipewire_target: 'vlc' };
+  sync.onSnapshot(daemonTarget);
+
+  timers.fireAll();
+  checkJson(
+    'no-echo setSetting reconciles getDesiredTarget back to store on expiry',
+    sync.getDesiredTarget(),
+    { mpris_player: 'spotify', pipewire_target: 'spotify' }
+  );
+
+  store.mprisPlayer = 'mpv';
+  sync.onSettingChange('mprisPlayer', 'mpv');
+  await flushMicrotasks();
+  checkJson('external edit after no-echo expiry is delivered', sent.at(-1), {
+    mpris_player: 'mpv',
+    pipewire_target: 'spotify'
+  });
+}
+
+// 8. Partial write failure still flushes first key + trims untrimmed setTarget inputs
+{
+  const timers = createFakeTimers();
+  const store: Record<TargetSettingKey, string> = {
+    mprisPlayer: 'spotify',
+    pipewireTarget: 'spotify'
+  };
+  const sent: TargetPair[] = [];
+
+  const sync = createTargetSync({
+    getDaemonTarget: () => ({
+      mpris_player: 'spotify',
+      pipewire_target: 'spotify'
+    }),
+    getSetting: (key) => store[key],
+    isRunning: () => true,
+    send: async (target) => {
+      sent.push(target);
+    },
+    setSetting: (key, value) => {
+      if (key === 'pipewireTarget') {
+        throw new Error('pipewireTarget rejected');
+      }
+      store[key] = value;
+    },
+    startTimer: timers.startTimer
+  });
+
+  let threw = false;
+  try {
+    sync.setTarget('  vlc  ', '  mpv  ');
+  } catch {
+    threw = true;
+  }
+  check('partial write failure rethrows error', threw, true);
+  check(
+    'first setting written trimmed before failure',
+    store.mprisPlayer,
+    'vlc'
+  );
+  check(
+    'failed setting rolled back in desired target',
+    sync.getDesiredTarget().pipewire_target,
+    'spotify'
+  );
+  await flushMicrotasks();
+  checkJson(
+    'partial write failure still flushes succeeded setting to daemon',
+    sent,
+    [{ mpris_player: 'vlc', pipewire_target: 'spotify' }]
+  );
+
+  // Echo for the trimmed first write consumes cleanly and cancels its timer
+  sync.onSettingChange('mprisPlayer', ' vlc ');
+  check('trimmed echo cancels echo timer', timers.activeCount(), 0);
 }

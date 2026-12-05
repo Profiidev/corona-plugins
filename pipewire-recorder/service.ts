@@ -335,15 +335,15 @@ export default async function main(cx: Context): Promise<void> {
   setState('msg', null);
   setState('enriching', false);
 
-  onCall((call) => {
-    void answer(call);
-  });
-
   onChange((change) => {
     if ('secret' in change) {
       return;
     }
     void applySettingChange(change.key, change.value);
+  });
+
+  onCall((call) => {
+    void answer(call);
   });
 
   await runSupervisor(cx);

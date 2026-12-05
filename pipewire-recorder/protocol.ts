@@ -847,6 +847,7 @@ export type TargetPair = {
 export type TargetSettingKey = 'mprisPlayer' | 'pipewireTarget';
 
 export type TargetSyncDeps = {
+  echoTimeoutMs?: number;
   getDaemonTarget: () => TargetPair | null;
   getSetting: (key: TargetSettingKey) => string;
   isRunning: () => boolean;
@@ -854,6 +855,7 @@ export type TargetSyncDeps = {
   schedule?: (fn: () => void) => void;
   send: (target: TargetPair) => Promise<void>;
   setSetting: (key: TargetSettingKey, value: string) => void;
+  startTimer?: (fn: () => void, ms: number) => () => void;
 };
 
 export type TargetSync = {
@@ -863,6 +865,15 @@ export type TargetSync = {
   resetDaemon: () => void;
   setTarget: (mprisPlayer: string, pipewireTarget: string) => void;
 };
+
+const DEFAULT_ECHO_TIMEOUT_MS = 1000;
+
+function defaultStartTimer(fn: () => void, ms: number): () => void {
+  const id = setTimeout(fn, ms);
+  return () => {
+    clearTimeout(id);
+  };
+}
 
 export function sameTarget(a: TargetPair, b: TargetPair): boolean {
   return (
@@ -881,10 +892,32 @@ export function createTargetSync(deps: TargetSyncDeps): TargetSync {
     mprisPlayer: [],
     pipewireTarget: []
   };
+  const cancelEchoTimers: Record<TargetSettingKey, (() => void) | null> = {
+    mprisPlayer: null,
+    pipewireTarget: null
+  };
   let pendingTarget: TargetPair | null = null;
   let scheduled = false;
 
   const schedule = deps.schedule ?? queueMicrotask;
+  const startTimer = deps.startTimer ?? defaultStartTimer;
+  const echoTimeoutMs = deps.echoTimeoutMs ?? DEFAULT_ECHO_TIMEOUT_MS;
+
+  function cancelEchoTimer(key: TargetSettingKey): void {
+    const cancel = cancelEchoTimers[key];
+    if (cancel) {
+      cancelEchoTimers[key] = null;
+      cancel();
+    }
+  }
+
+  function armEchoTimer(key: TargetSettingKey): void {
+    cancelEchoTimer(key);
+    cancelEchoTimers[key] = startTimer(() => {
+      cancelEchoTimers[key] = null;
+      pendingEchoes[key].length = 0;
+    }, echoTimeoutMs);
+  }
 
   function readDesired(): TargetPair {
     const mpris =
@@ -939,20 +972,31 @@ export function createTargetSync(deps: TargetSyncDeps): TargetSync {
       deps.setSetting(key, value);
     } catch (error) {
       queue.pop();
+      if (queue.length === 0) {
+        cancelEchoTimer(key);
+      }
       throw error;
+    }
+    if (queue.length > 0) {
+      armEchoTimer(key);
     }
   }
 
   return {
     getDesiredTarget: readDesired,
     onSettingChange(key, value) {
+      const normalized = value.trim();
       const queue = pendingEchoes[key];
-      const idx = queue.indexOf(value);
+      const idx = queue.indexOf(normalized);
       if (idx !== -1) {
         queue.splice(0, idx + 1);
+        if (queue.length === 0) {
+          cancelEchoTimer(key);
+        }
         return;
       }
       queue.length = 0;
+      cancelEchoTimer(key);
       scheduleFlush();
     },
     onSnapshot(target) {
@@ -964,9 +1008,14 @@ export function createTargetSync(deps: TargetSyncDeps): TargetSync {
       pendingTarget = null;
     },
     setTarget(mprisPlayer, pipewireTarget) {
-      writeSetting('mprisPlayer', mprisPlayer);
-      writeSetting('pipewireTarget', pipewireTarget);
-      scheduleFlush();
+      const player = mprisPlayer.trim();
+      const target = pipewireTarget.trim();
+      try {
+        writeSetting('mprisPlayer', player);
+        writeSetting('pipewireTarget', target);
+      } finally {
+        scheduleFlush();
+      }
     }
   };
 }
