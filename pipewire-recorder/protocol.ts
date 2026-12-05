@@ -32,6 +32,15 @@ export type MultiStreamLayout =
   | 'multi_track'
   | 'mix_down';
 
+export const MULTI_STREAM_LAYOUTS: {
+  id: MultiStreamLayout;
+  label: string;
+}[] = [
+  { id: 'separate_channels', label: 'Separate channels' },
+  { id: 'multi_track', label: 'Multi-track (.mka)' },
+  { id: 'mix_down', label: 'Stereo mixdown' }
+];
+
 export type ChannelSource = {
   channels: number[];
   media_class: string;
@@ -362,7 +371,7 @@ function normalizeChannelSources(value: unknown): ChannelSource[] {
   return sources;
 }
 
-function normalizeNodeState(value: unknown): NodeState | null {
+export function normalizeNodeState(value: unknown): NodeState | null {
   if (!isRecord(value)) {
     return null;
   }
@@ -519,16 +528,11 @@ export function applyEvent(
   switch (event.type) {
     case 'snapshot': {
       return {
-        bit_exact_detail:
-          typeof event.bit_exact_detail === 'string'
-            ? event.bit_exact_detail
-            : null,
-        bit_exact_status: normalizeOptionalBitExactStatus(
-          event.bit_exact_status
-        ),
-        bit_exact_strict: event.bit_exact_strict === true,
+        bit_exact_detail: event.bit_exact_detail,
+        bit_exact_status: event.bit_exact_status,
+        bit_exact_strict: event.bit_exact_strict,
         bitrate_kbps: event.bitrate_kbps,
-        capabilities: normalizeStringArray(event.capabilities),
+        capabilities: event.capabilities,
         capturing: event.capturing,
         daemon: 'running',
         deezer_itunes: event.deezer_itunes,
@@ -538,19 +542,19 @@ export function applyEvent(
         index_count: event.index_count,
         language: event.language,
         lrclib: event.lrclib,
-        manual_layout: normalizeMultiStreamLayout(event.manual_layout),
-        manual_recording: event.manual_recording ?? false,
-        manual_targets: normalizeStringArray(event.manual_targets),
+        manual_layout: event.manual_layout,
+        manual_recording: event.manual_recording,
+        manual_targets: event.manual_targets,
         mpris_player: event.mpris_player,
         musicbrainz: event.musicbrainz,
         output_dir: event.output_dir,
         output_format: event.output_format,
         pipewire_target: event.pipewire_target,
         player: event.player,
-        pw_node: normalizeNodeState(event.pw_node),
+        pw_node: event.pw_node,
         recording_enabled: event.recording_enabled,
-        silence_detection_enabled: event.silence_detection_enabled === true,
-        track: normalizeTrackState(event.track),
+        silence_detection_enabled: event.silence_detection_enabled,
+        track: event.track,
         track_end_grace_ms: event.track_end_grace_ms,
         virtual_sink: event.virtual_sink
       };
@@ -666,20 +670,10 @@ export function formatChannelSources(sources: ChannelSource[]): string {
 }
 
 export function formatMultiStreamLayout(layout: MultiStreamLayout): string {
-  switch (layout) {
-    case 'separate_channels': {
-      return 'Separate channels';
-    }
-    case 'multi_track': {
-      return 'Multi-track (.mka)';
-    }
-    case 'mix_down': {
-      return 'Stereo mixdown';
-    }
-    default: {
-      return 'Separate channels';
-    }
-  }
+  return (
+    MULTI_STREAM_LAYOUTS.find((entry) => entry.id === layout)?.label ??
+    'Separate channels'
+  );
 }
 
 export function formatSilenceWarning(

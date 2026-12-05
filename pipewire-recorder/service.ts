@@ -24,7 +24,9 @@ import {
   hasCapability,
   initialSnapshot,
   isMultiStreamLayout,
-  parseEvent
+  normalizeNodeState,
+  parseEvent,
+  toggleManualTarget
 } from './protocol.ts';
 import { isObject } from './state.ts';
 
@@ -100,6 +102,57 @@ function parseManualOptions(args: Args): ManualRecordingOptions {
   return opts;
 }
 
+function resolveManualOptions(args: Args): ManualRecordingOptions | undefined {
+  if (!hasCapability(current, 'multi_stream')) {
+    return undefined;
+  }
+  const parsed = parseManualOptions(args);
+  const targets =
+    parsed.targets && parsed.targets.length > 0
+      ? parsed.targets
+      : current.manual_targets.length > 0
+        ? current.manual_targets
+        : undefined;
+  const layout = parsed.layout ?? (targets ? current.manual_layout : undefined);
+  return {
+    ...(layout ? { layout } : {}),
+    ...(targets ? { targets } : {}),
+    ...(parsed.title ? { title: parsed.title } : {})
+  };
+}
+
+async function applyManualTargets(
+  targets: string[],
+  layout?: MultiStreamLayout
+): Promise<string> {
+  const payload: Record<string, Value> = {
+    cmd: 'set_manual_targets',
+    targets
+  };
+  if (layout) {
+    payload.layout = layout;
+  }
+  const prev = current;
+  publish({
+    ...current,
+    ...(layout ? { manual_layout: layout } : {}),
+    manual_targets: targets
+  });
+  try {
+    await sendCommand(payload);
+  } catch (error) {
+    publish(prev);
+    throw error;
+  }
+  if (layout) {
+    return `Manual layout: ${formatMultiStreamLayout(layout)}`;
+  }
+  if (targets.length === 0) {
+    return 'Cleared manual capture sources';
+  }
+  return `Manual sources (${targets.length}): ${targets.join(', ')}`;
+}
+
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
   cancelManualRecording: async () => {
     await sendCommand({ cmd: 'cancel_manual_recording' });
@@ -155,22 +208,10 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     return on ? 'Recording resumed' : 'Recording paused';
   },
   setManualTargets: async ({ layout, targets }) => {
-    const cleaned = parseStringList(targets);
+    const cleaned =
+      targets === undefined ? current.manual_targets : parseStringList(targets);
     const parsedLayout = parseOptionalLayout(layout);
-    const payload: Record<string, Value> = {
-      cmd: 'set_manual_targets',
-      targets: cleaned
-    };
-    if (parsedLayout) {
-      payload.layout = parsedLayout;
-    }
-    await sendCommand(payload);
-    if (cleaned.length === 0) {
-      return parsedLayout
-        ? `Manual layout: ${formatMultiStreamLayout(parsedLayout)}`
-        : 'Cleared manual capture sources';
-    }
-    return `Manual sources (${cleaned.length}): ${cleaned.join(', ')}`;
+    return applyManualTargets(cleaned, parsedLayout);
   },
   /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
   setSetting: async ({ key, value }) => {
@@ -212,10 +253,9 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       : 'Virtual capture sink disabled';
   },
   startManualRecording: async (args) => {
-    const opts = hasCapability(current, 'multi_stream')
-      ? parseManualOptions(args)
-      : undefined;
-    await sendCommand(buildManualCommand('start_manual_recording', opts));
+    await sendCommand(
+      buildManualCommand('start_manual_recording', resolveManualOptions(args))
+    );
     return 'Manual recording started';
   },
   stopManualRecording: async () => {
@@ -229,27 +269,24 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
   },
   toggleManualRecording: async (args) => {
     const wasManual = current.manual_recording;
-    let opts: ManualRecordingOptions | undefined = undefined;
-    if (!wasManual && hasCapability(current, 'multi_stream')) {
-      const parsed = parseManualOptions(args);
-      const targets =
-        parsed.targets && parsed.targets.length > 0
-          ? parsed.targets
-          : current.manual_targets.length > 0
-            ? current.manual_targets
-            : undefined;
-      const layout =
-        parsed.layout ?? (targets ? current.manual_layout : undefined);
-      opts = {
-        ...(layout ? { layout } : {}),
-        ...(targets ? { targets } : {}),
-        ...(parsed.title ? { title: parsed.title } : {})
-      };
-    }
+    const opts = wasManual ? undefined : resolveManualOptions(args);
     await sendCommand(buildManualCommand('toggle_manual_recording', opts));
     return wasManual
       ? 'Stopping manual recording…'
       : 'Manual recording started';
+  },
+  toggleManualTarget: async (args) => {
+    const node = normalizeNodeState(args);
+    if (!node) {
+      throw new Error('Invalid PipeWire node');
+    }
+    const next = toggleManualTarget(
+      current.manual_targets,
+      node,
+      args.isDevice === true,
+      args.enabled === true
+    );
+    return applyManualTargets(next);
   },
   verifyIndex: async () => {
     await sendCommand({ cmd: 'verify_index' });

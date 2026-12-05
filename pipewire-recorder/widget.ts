@@ -3,7 +3,7 @@ import { Empty } from 'corona/base';
 import { call } from 'corona/plugin';
 import { get } from 'corona/settings';
 import { bar, togglePanel } from 'corona/surface';
-import { hasCapability, widgetSummary } from './protocol.ts';
+import { widgetSummary } from './protocol.ts';
 import { snapshot } from './state.ts';
 import { RECORDING_DOT, recordIcon } from './ui.ts';
 
@@ -45,19 +45,7 @@ export default class Widget extends View {
         void call('toggle');
       })
       .on_mouse_down('middle', () => {
-        if (
-          snap &&
-          hasCapability(snap, 'multi_stream') &&
-          !snap.manual_recording &&
-          snap.manual_targets.length > 0
-        ) {
-          void call('toggleManualRecording', {
-            layout: snap.manual_layout,
-            targets: snap.manual_targets
-          });
-        } else {
-          void call('toggleManualRecording');
-        }
+        void call('toggleManualRecording');
       })
       .child(recordIcon(color, summary.state === 'recording'));
 

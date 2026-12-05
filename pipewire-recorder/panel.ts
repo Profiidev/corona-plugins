@@ -33,6 +33,7 @@ import {
 } from 'corona/pipewire';
 import {
   type BitExactBadge,
+  MULTI_STREAM_LAYOUTS,
   type NodeState,
   type RecorderSnapshot,
   type TrackState,
@@ -47,8 +48,7 @@ import {
   isMultiStreamLayout,
   linearToPercent,
   matchesPipeWireTarget,
-  percentToLinear,
-  toggleManualTarget
+  percentToLinear
 } from './protocol.ts';
 import {
   enriching,
@@ -81,12 +81,6 @@ const LANGUAGES = [
   { id: 'auto', label: 'System' },
   { id: 'en', label: 'English' },
   { id: 'de', label: 'Deutsch' }
-];
-
-const MANUAL_LAYOUTS = [
-  { id: 'separate_channels', label: 'Separate channels' },
-  { id: 'multi_track', label: 'Multi-track (.mka)' },
-  { id: 'mix_down', label: 'Stereo mixdown' }
 ];
 
 /** Live status, listening loopback volume, recent FLAC recordings, and stream selection. */
@@ -871,23 +865,13 @@ export default class Panel extends View {
       (supportsMultiStream && snap.manual_targets.length > 0);
 
     const startManual = (cx: Context): void => {
-      if (!supportsMultiStream) {
-        this.run('startManualRecording', null, cx);
-        return;
-      }
-      const latest = snapshot() ?? snap;
-      const args: Record<string, Value> = {
-        layout: latest.manual_layout
-      };
-      if (latest.manual_targets.length > 0) {
-        args.targets = latest.manual_targets;
-      }
-      const title = this.manualTitleInput.value().trim();
+      const title = supportsMultiStream
+        ? this.manualTitleInput.value().trim()
+        : '';
       if (title) {
-        args.title = title;
         this.manualTitleInput.set_value('');
       }
-      this.run('startManualRecording', args, cx);
+      this.run('startManualRecording', title ? { title } : null, cx);
     };
 
     const manualStartButton = new Button('pwr-manual-start')
@@ -920,18 +904,11 @@ export default class Panel extends View {
               .child(
                 new Select(
                   'pwr-manual-layout',
-                  () => MANUAL_LAYOUTS,
+                  () => MULTI_STREAM_LAYOUTS,
                   (r) => div().child(r.label),
                   (id, cx) => {
                     if (isMultiStreamLayout(id)) {
-                      this.run(
-                        'setManualTargets',
-                        {
-                          layout: id,
-                          targets: (snapshot() ?? snap).manual_targets
-                        },
-                        cx
-                      );
+                      this.run('setManualTargets', { layout: id }, cx);
                     }
                   }
                 )
@@ -1433,13 +1410,19 @@ export default class Panel extends View {
                         .checked(inManual)
                         .tooltip('Include in manual multi-stream capture')
                         .on_change((checked, cx) => {
-                          const next = toggleManualTarget(
-                            (snapshot() ?? snap).manual_targets,
-                            n,
-                            isDevice,
-                            checked
+                          this.run(
+                            'toggleManualTarget',
+                            {
+                              app_name: n.app_name,
+                              binary_name: n.binary_name,
+                              enabled: checked,
+                              id: n.id,
+                              isDevice,
+                              node_name: n.node_name,
+                              serial: n.serial
+                            },
+                            cx
                           );
-                          this.run('setManualTargets', { targets: next }, cx);
                         })
                     )
                   )
