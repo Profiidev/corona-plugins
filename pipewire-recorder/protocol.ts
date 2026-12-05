@@ -585,7 +585,9 @@ export function hasCapability(
   snap: RecorderSnapshot | null | undefined,
   capability: string
 ): boolean {
-  return snap?.capabilities.includes(capability) === true;
+  return (
+    Array.isArray(snap?.capabilities) && snap.capabilities.includes(capability)
+  );
 }
 
 /** Lossy formats take a bitrate; FLAC and WAV ignore it. */
@@ -755,9 +757,7 @@ export function bitExactBadge(snap: RecorderSnapshot): BitExactBadge | null {
     return {
       label: src && dst ? `Resampled (${src} → ${dst})` : 'Resampled',
       tone,
-      tooltip: snap.bit_exact_detail
-        ? `${snap.bit_exact_detail}\n${advice}`
-        : advice
+      tooltip: snap.bit_exact_detail || advice
     };
   }
 
@@ -767,9 +767,7 @@ export function bitExactBadge(snap: RecorderSnapshot): BitExactBadge | null {
     return {
       label: `Bit-depth reduced (${source_format} → ${capture_format})`,
       tone,
-      tooltip: snap.bit_exact_detail
-        ? `${snap.bit_exact_detail}\n${advice}`
-        : advice
+      tooltip: snap.bit_exact_detail || advice
     };
   }
 
@@ -778,9 +776,7 @@ export function bitExactBadge(snap: RecorderSnapshot): BitExactBadge | null {
   return {
     label: `Channels changed (${source_channels} → ${capture_channels}ch)`,
     tone,
-    tooltip: snap.bit_exact_detail
-      ? `${snap.bit_exact_detail}\n${advice}`
-      : advice
+    tooltip: snap.bit_exact_detail || advice
   };
 }
 
@@ -903,9 +899,12 @@ export function widgetSummary(snap: RecorderSnapshot | null): {
       track.duration_ms > 0
         ? ` (${formatClock(track.captured_ms)} / ${formatClock(track.duration_ms)})`
         : '';
+    const silentInfo = track.stream_silent
+      ? ` · ${formatSilenceWarning(track.silent_ms, snap.language)}`
+      : '';
     return {
       state: 'recording',
-      tooltip: `Recording · ${track.artist} – ${track.title}${progress}`
+      tooltip: `Recording · ${track.artist} – ${track.title}${progress}${silentInfo}`
     };
   }
   if (track && (track.status === 'skipped' || track.status === 'invalidated')) {

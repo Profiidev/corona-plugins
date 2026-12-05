@@ -875,11 +875,12 @@ export default class Panel extends View {
         this.run('startManualRecording', null, cx);
         return;
       }
+      const latest = snapshot() ?? snap;
       const args: Record<string, Value> = {
-        layout: snap.manual_layout
+        layout: latest.manual_layout
       };
-      if (snap.manual_targets.length > 0) {
-        args.targets = snap.manual_targets;
+      if (latest.manual_targets.length > 0) {
+        args.targets = latest.manual_targets;
       }
       const title = this.manualTitleInput.value().trim();
       if (title) {
@@ -925,7 +926,10 @@ export default class Panel extends View {
                     if (isMultiStreamLayout(id)) {
                       this.run(
                         'setManualTargets',
-                        { layout: id, targets: snap.manual_targets },
+                        {
+                          layout: id,
+                          targets: (snapshot() ?? snap).manual_targets
+                        },
                         cx
                       );
                     }
@@ -946,34 +950,45 @@ export default class Panel extends View {
       : h_flex().items_center().justify_end().gap_2().child(manualStartButton);
 
     if (!track) {
-      return group(theme, [
-        h_flex()
-          .items_center()
-          .gap_2p5()
-          .child(tile(theme, 'icons/music.svg'))
-          .child(
-            text(
-              theme,
-              snap.player
-                ? 'No active track'
-                : snap.mpris_player
-                  ? `Waiting for ${snap.mpris_player}`
-                  : snap.pipewire_target
-                    ? `Ready · ${snap.pipewire_target}`
-                    : snap.manual_targets.length > 0
-                      ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
-                      : 'No player selected',
-              snap.player
-                ? `Player status: ${snap.player.status}`
-                : snap.mpris_player
-                  ? 'Start playback to record automatically'
-                  : canStartManual
-                    ? 'Start a manual recording below'
-                    : 'Choose a stream or device on the Streams tab'
+      const idleContent = v_flex()
+        .gap_2()
+        .child(
+          h_flex()
+            .items_center()
+            .gap_2p5()
+            .child(tile(theme, 'icons/music.svg'))
+            .child(
+              text(
+                theme,
+                snap.player
+                  ? 'No active track'
+                  : snap.mpris_player
+                    ? `Waiting for ${snap.mpris_player}`
+                    : snap.pipewire_target
+                      ? `Ready · ${snap.pipewire_target}`
+                      : snap.manual_targets.length > 0
+                        ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
+                        : 'No player selected',
+                snap.player
+                  ? `Player status: ${snap.player.status}`
+                  : snap.mpris_player
+                    ? 'Start playback to record automatically'
+                    : canStartManual
+                      ? 'Start a manual recording below'
+                      : 'Choose a stream or device on the Streams tab'
+              )
             )
-          ),
-        manualStartRow
-      ]);
+        );
+      if (quality) {
+        idleContent.child(
+          h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(qualityBadge(quality, theme))
+        );
+      }
+      return group(theme, [idleContent, manualStartRow]);
     }
 
     const pct =
@@ -988,13 +1003,16 @@ export default class Panel extends View {
       .gap_2()
       .child(trackHeader(track, 'Unknown title', theme));
 
+    const autoPills: Element[] = [];
     if (quality) {
+      autoPills.push(qualityBadge(quality, theme));
+    }
+    if (track.status === 'recording' && track.stream_silent) {
+      autoPills.push(silenceWarningPill(track.silent_ms, snap.language, theme));
+    }
+    if (autoPills.length > 0) {
       trackContent.child(
-        h_flex()
-          .flex_wrap()
-          .items_center()
-          .gap_1p5()
-          .child(qualityBadge(quality, theme))
+        h_flex().flex_wrap().items_center().gap_1p5().children(autoPills)
       );
     }
 
@@ -1254,11 +1272,7 @@ export default class Panel extends View {
                 .label('Clear')
                 .loading(this.busy.has('setManualTargets'))
                 .on_click((_e, cx) =>
-                  this.run(
-                    'setManualTargets',
-                    { layout: snap.manual_layout, targets: [] },
-                    cx
-                  )
+                  this.run('setManualTargets', { targets: [] }, cx)
                 )
             )
         ])
@@ -1420,16 +1434,12 @@ export default class Panel extends View {
                         .tooltip('Include in manual multi-stream capture')
                         .on_change((checked, cx) => {
                           const next = toggleManualTarget(
-                            snap.manual_targets,
+                            (snapshot() ?? snap).manual_targets,
                             n,
                             isDevice,
                             checked
                           );
-                          this.run(
-                            'setManualTargets',
-                            { layout: snap.manual_layout, targets: next },
-                            cx
-                          );
+                          this.run('setManualTargets', { targets: next }, cx);
                         })
                     )
                   )

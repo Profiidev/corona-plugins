@@ -139,6 +139,11 @@ check('wav is lossless', isLossy('wav'), false);
 // Legacy safe defaults for #25, #26, #27
 checkJson('legacy capabilities default', snap.capabilities, []);
 check('legacy hasCapability false', hasCapability(snap, 'bit_exact'), false);
+check(
+  'hasCapability safe on pre-upgrade persisted snapshot',
+  hasCapability({ ...snap, capabilities: undefined }, 'bit_exact'),
+  false
+);
 check('legacy bit_exact_strict default', snap.bit_exact_strict, false);
 check('legacy bit_exact_status default', snap.bit_exact_status, null);
 check('legacy bit_exact_detail default', snap.bit_exact_detail, null);
@@ -370,14 +375,29 @@ check(
 );
 check('resampled badge warn tone', resampledWarn?.tone, 'warn');
 check(
-  'resampled tooltip includes detail',
-  resampledWarn?.tooltip.includes('48000 Hz'),
+  'resampled tooltip uses backend detail without duplicating advice',
+  resampledWarn?.tooltip,
+  'Graph clock running at 48000 Hz while source is 44100 Hz'
+);
+
+const resampledNoDetail = bitExactBadge({
+  ...resampledSnap,
+  bit_exact_detail: null
+});
+check(
+  'resampled tooltip falls back to remediation advice when detail absent',
+  resampledNoDetail?.tooltip.includes('default.clock.allowed-rates'),
   true
 );
+
+const idleResampledBadge = bitExactBadge({
+  ...resampledSnap,
+  track: null
+});
 check(
-  'resampled tooltip includes remediation',
-  resampledWarn?.tooltip.includes('default.clock.allowed-rates'),
-  true
+  'idle bit-exact badge shown without active track',
+  idleResampledBadge?.label,
+  'Resampled (44.1 → 48 kHz)'
 );
 
 const resampledStrict = bitExactBadge({
@@ -655,6 +675,27 @@ check(
   'widget recording tooltip',
   recWidget.tooltip,
   'Recording · Daft Punk – Digital Love (0:42 / 4:58)'
+);
+
+const silentAutoRecWidget = widgetSummary({
+  ...snap,
+  track: snap.track
+    ? {
+        ...snap.track,
+        silent_ms: 3000,
+        stream_silent: true
+      }
+    : null
+});
+check(
+  'widget silent auto recording state',
+  silentAutoRecWidget.state,
+  'recording'
+);
+check(
+  'widget silent auto recording tooltip',
+  silentAutoRecWidget.tooltip,
+  'Recording · Daft Punk – Digital Love (0:42 / 4:58) · Kein Signal (stumm · 0:03)'
 );
 
 const pausedWidget = widgetSummary({ ...snap, recording_enabled: false });

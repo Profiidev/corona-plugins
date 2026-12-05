@@ -14,7 +14,12 @@ function isSnapshot(value: Value): value is RecorderSnapshot {
     isObject(value) &&
     typeof value.daemon === 'string' &&
     typeof value.recording_enabled === 'boolean' &&
-    isObject(value.virtual_sink)
+    isObject(value.virtual_sink) &&
+    Array.isArray(value.capabilities) &&
+    Array.isArray(value.manual_targets) &&
+    typeof value.manual_layout === 'string' &&
+    (value.track === null ||
+      (isObject(value.track) && Array.isArray(value.track.sources)))
   );
 }
 

@@ -212,7 +212,9 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       : 'Virtual capture sink disabled';
   },
   startManualRecording: async (args) => {
-    const opts = parseManualOptions(args);
+    const opts = hasCapability(current, 'multi_stream')
+      ? parseManualOptions(args)
+      : undefined;
     await sendCommand(buildManualCommand('start_manual_recording', opts));
     return 'Manual recording started';
   },
@@ -228,25 +230,21 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
   toggleManualRecording: async (args) => {
     const wasManual = current.manual_recording;
     let opts: ManualRecordingOptions | undefined = undefined;
-    if (!wasManual) {
+    if (!wasManual && hasCapability(current, 'multi_stream')) {
       const parsed = parseManualOptions(args);
-      if (hasCapability(current, 'multi_stream')) {
-        const targets =
-          parsed.targets && parsed.targets.length > 0
-            ? parsed.targets
-            : current.manual_targets.length > 0
-              ? current.manual_targets
-              : undefined;
-        const layout =
-          parsed.layout ?? (targets ? current.manual_layout : undefined);
-        opts = {
-          ...(layout ? { layout } : {}),
-          ...(targets ? { targets } : {}),
-          ...(parsed.title ? { title: parsed.title } : {})
-        };
-      } else {
-        opts = parsed;
-      }
+      const targets =
+        parsed.targets && parsed.targets.length > 0
+          ? parsed.targets
+          : current.manual_targets.length > 0
+            ? current.manual_targets
+            : undefined;
+      const layout =
+        parsed.layout ?? (targets ? current.manual_layout : undefined);
+      opts = {
+        ...(layout ? { layout } : {}),
+        ...(targets ? { targets } : {}),
+        ...(parsed.title ? { title: parsed.title } : {})
+      };
     }
     await sendCommand(buildManualCommand('toggle_manual_recording', opts));
     return wasManual
