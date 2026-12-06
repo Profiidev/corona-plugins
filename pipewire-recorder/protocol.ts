@@ -178,6 +178,8 @@ export type RecorderSnapshot = {
   manual_targets: string[];
   manual_layout: MultiStreamLayout;
   track_end_grace_ms: number;
+  /** Omitted by daemons without pre-roll. */
+  pre_roll_ms?: number;
   language: string;
   enrichment_enabled: boolean;
   musicbrainz: boolean;
@@ -570,6 +572,11 @@ export function parseEvent(line: string): IpcEvent | null {
         manual_layout: normalizeMultiStreamLayout(parsed.manual_layout),
         manual_recording: parsed.manual_recording === true,
         manual_targets: normalizeStringArray(parsed.manual_targets),
+        pre_roll_ms:
+          typeof parsed.pre_roll_ms === 'number' &&
+          Number.isFinite(parsed.pre_roll_ms)
+            ? parsed.pre_roll_ms
+            : undefined,
         pw_node: normalizeNodeState(parsed.pw_node),
         silence_detection_enabled: parsed.silence_detection_enabled === true,
         track: normalizeTrackState(parsed.track)
@@ -649,6 +656,7 @@ export function applyEvent(
         output_format: event.output_format,
         pipewire_target: event.pipewire_target,
         player: event.player,
+        pre_roll_ms: event.pre_roll_ms,
         pw_node: event.pw_node,
         recording_enabled: event.recording_enabled,
         silence_detection_enabled: event.silence_detection_enabled,

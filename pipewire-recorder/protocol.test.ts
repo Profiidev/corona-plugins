@@ -362,6 +362,7 @@ const modernSnapLine = JSON.stringify({
   output_format: 'flac',
   pipewire_target: 'alsa_output.speakers',
   player: null,
+  pre_roll_ms: 750,
   pw_node: {
     app_name: 'Speakers',
     binary_name: '',
@@ -452,6 +453,8 @@ check(
 check('modern manual_layout', modernSnap.manual_layout, 'multi_track');
 check('modern spool_bytes', modernSnap.track?.spool_bytes, 1_503_238_554);
 check('legacy track omits spool_bytes', snap.track?.spool_bytes, undefined);
+check('modern pre_roll_ms', modernSnap.pre_roll_ms, 750);
+check('legacy omits pre_roll_ms', snap.pre_roll_ms, undefined);
 check('spool size', formatBytes(1_503_238_554), '1.4 GiB');
 check('spool size small', formatBytes(512), '512 B');
 check('spool size MiB', formatBytes(5 * 1024 * 1024), '5.0 MiB');
