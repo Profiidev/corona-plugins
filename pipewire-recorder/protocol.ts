@@ -121,6 +121,8 @@ export type Level = {
   peak_dbfs: number;
   rms_dbfs: number;
   clipping: boolean;
+  /** Decaying peak-hold marker; omitted by daemons without it. */
+  peak_hold_dbfs?: number;
 };
 
 export type AudioLevels = Level & {
@@ -140,6 +142,8 @@ export type RecordedEntry = {
   file_path: string;
   recorded_at_unix: number;
   duration_ms: number;
+  /** Source names of a multi-stream recording; absent or empty for single-source ones. */
+  sources?: string[];
 };
 
 export type MprisPlayerInfo = {
@@ -492,7 +496,10 @@ function normalizeLevel(value: Record<string, unknown>): Level {
   return {
     clipping: value.clipping === true,
     peak_dbfs: normalizeDbfs(value.peak_dbfs),
-    rms_dbfs: normalizeDbfs(value.rms_dbfs)
+    rms_dbfs: normalizeDbfs(value.rms_dbfs),
+    ...(value.peak_hold_dbfs === undefined
+      ? {}
+      : { peak_hold_dbfs: normalizeDbfs(value.peak_hold_dbfs) })
   };
 }
 
@@ -570,6 +577,18 @@ export function parseEvent(line: string): IpcEvent | null {
     }
     if (parsed.type === 'audio_levels') {
       return { type: 'audio_levels', ...normalizeAudioLevels(parsed) };
+    }
+    if (parsed.type === 'recent_tracks') {
+      return {
+        ...parsed,
+        entries: (Array.isArray(parsed.entries) ? parsed.entries : [])
+          .filter((entry) => isRecord(entry))
+          .map((entry) =>
+            Object.assign(entry, {
+              sources: normalizeStringArray(entry.sources)
+            })
+          )
+      };
     }
     if (parsed.type === 'recording_split') {
       return {
@@ -890,15 +909,19 @@ export function buildLevelMeterCommand(
 }
 
 /**
- * Applies an `audio_levels` frame. The idle frame (no audio, every level at the
- * floor) carries no `sources`, so multi-stream meters keep their rows and drop
- * to the floor instead of switching to per-channel rows.
+ * Applies an `audio_levels` frame. Daemons without peak hold send the idle frame
+ * (no audio, every level at the floor) without `sources`, so multi-stream meters
+ * keep their rows and drop to the floor instead of switching to per-channel rows.
  */
 export function mergeAudioLevels(
   prev: AudioLevels | null,
   next: AudioLevels
 ): AudioLevels {
-  const idle = next.peak_dbfs <= LEVEL_FLOOR_DBFS && next.sources.length === 0;
+  // Daemons with peak hold name the sources in the idle frame too, so `[]` there means single-stream
+  const idle =
+    next.peak_dbfs <= LEVEL_FLOOR_DBFS &&
+    next.sources.length === 0 &&
+    next.peak_hold_dbfs === undefined;
   if (!idle || !prev || prev.sources.length === 0) {
     return next;
   }

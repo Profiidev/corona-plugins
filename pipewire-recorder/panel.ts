@@ -1,4 +1,5 @@
 import {
+  type Color,
   type Context,
   type Element,
   type Entity,
@@ -107,6 +108,9 @@ export default class Panel extends View {
   declare private bitrateInput: InputState;
   declare private recheckDaysInput: InputState;
   declare private graceInput: InputState;
+  declare private preRollInput: InputState;
+  declare private spoolThresholdInput: InputState;
+  declare private spoolDirInput: InputState;
   declare private busy: Set<string>;
   declare private volume: SliderState;
   declare private dragging: boolean;
@@ -155,6 +159,21 @@ export default class Panel extends View {
     this.commitNumber(this.bitrateInput, 'bitrateKbps', 32, 1024);
     this.commitNumber(this.recheckDaysInput, 'enrichRecheckDays', 0, 365);
     this.commitNumber(this.graceInput, 'trackEndGraceMs', 0, 30_000);
+    this.preRollInput = numberState(0, 5000, 250, get('preRollMs'));
+    this.commitNumber(this.preRollInput, 'preRollMs', 0, 5000);
+    this.spoolThresholdInput = numberState(
+      0,
+      4096,
+      16,
+      get('spoolThresholdMib')
+    );
+    this.commitNumber(this.spoolThresholdInput, 'spoolThresholdMib', 0, 4096);
+    this.spoolDirInput = InputState('default', get('spoolDir'));
+    const commitSpoolDir = (_e: unknown, cx: Context): void => {
+      this.setSetting('spoolDir', this.spoolDirInput.value().trim(), cx);
+    };
+    this.spoolDirInput.on('submit', commitSpoolDir);
+    this.spoolDirInput.on('blur', commitSpoolDir);
 
     this.volume = SliderState.new({ max: 100, min: 0, value: 100 });
     this.volume.on('change', (val) => {
@@ -284,13 +303,21 @@ export default class Panel extends View {
     this.bitrateInput.set_value(String(get('bitrateKbps')));
     this.recheckDaysInput.set_value(String(get('enrichRecheckDays')));
     this.graceInput.set_value(String(get('trackEndGraceMs')));
+    this.preRollInput.set_value(String(get('preRollMs')));
+    this.spoolThresholdInput.set_value(String(get('spoolThresholdMib')));
+    this.spoolDirInput.set_value(get('spoolDir'));
     this.page = 'settings';
     cx.notify();
   }
 
   private commitNumber(
     input: InputState,
-    key: 'bitrateKbps' | 'enrichRecheckDays' | 'trackEndGraceMs',
+    key:
+      | 'bitrateKbps'
+      | 'enrichRecheckDays'
+      | 'trackEndGraceMs'
+      | 'preRollMs'
+      | 'spoolThresholdMib',
     min: number,
     max: number
   ): void {
@@ -583,6 +610,24 @@ export default class Panel extends View {
             'Track end grace (ms)',
             'Jump back near the end ends it; 0 = off',
             new NumberInput(this.graceInput).w_32()
+          ),
+          row(
+            theme,
+            'Pre-roll (ms)',
+            'Audio kept for late-announced tracks; 0 = off',
+            new NumberInput(this.preRollInput).w_32()
+          ),
+          row(
+            theme,
+            'Spool folder',
+            'Disk buffer for long takes; empty = default',
+            new Input(this.spoolDirInput).w_40()
+          ),
+          row(
+            theme,
+            'Spool threshold (MiB)',
+            'Automatic takes spool above this; 0 = manual only',
+            new NumberInput(this.spoolThresholdInput).w_32()
           ),
           row(
             theme,
@@ -1273,8 +1318,7 @@ export default class Panel extends View {
                 .text_color(theme.muted_foreground)
                 .child(formatClock(entry.duration_ms))
             )
-            // Shortcut: entries carry no layout, so every manual recording (the only multi-stream ones) offers it; upgrade if the index gains one
-            .when(canSplit && entry.album === 'Manual Recordings', (el) =>
+            .when(canSplit && (entry.sources?.length ?? 0) > 1, (el) =>
               el.children(
                 [false, true].map((mixdown) =>
                   new Button(`pwr-${mixdown ? 'mix' : 'split'}-${idx}`)
@@ -1621,16 +1665,17 @@ class LevelMeter extends View {
           .child('Waiting for audio…')
       ]);
     }
-    const rows: [string, Level][] =
+    const rows: [string, Level, boolean][] =
       levels.sources.length > 0
-        ? levels.sources.map((src) => [src.name, src])
+        ? levels.sources.map((src) => [src.name, src, src.silent])
         : levels.channels.map((ch) => [
             levels.channels.length === 2
               ? ch.index === 0
                 ? 'L'
                 : 'R'
               : `Ch ${ch.index + 1}`,
-            ch
+            ch,
+            false
           ]);
     return group(theme, [
       v_flex()
@@ -1649,21 +1694,50 @@ class LevelMeter extends View {
               .child('CLIPPING')
           )
         )
-        .children(rows.map(([label, level]) => levelRow(label, level, theme)))
+        .children(
+          rows.map(([label, level, silent]) =>
+            levelRow(label, level, silent, theme)
+          )
+        )
     ]);
   }
 }
 
-/** Bar spans -60..0 dBFS of the peak level. */
-function levelRow(label: string, level: Level, theme: Theme): Element {
-  const pct = Math.max(0, Math.min(100, ((level.peak_dbfs + 60) / 60) * 100));
-  const band = levelBand(level.peak_dbfs);
+const toPct = (dbfs: number): number =>
+  Math.max(0, Math.min(100, ((dbfs + 60) / 60) * 100));
+
+const bandColor = (dbfs: number): Color => {
+  const band = levelBand(dbfs);
+  return band === 'ok'
+    ? ONLINE_DOT
+    : band === 'warn'
+      ? WARNING_DOT
+      : RECORDING_DOT;
+};
+
+/** Bar spans -60..0 dBFS of the peak level, with a tick at the peak-hold level. */
+function levelRow(
+  label: string,
+  level: Level,
+  silent: boolean,
+  theme: Theme
+): Element {
+  const hold = level.peak_hold_dbfs;
   return h_flex()
     .items_center()
     .gap_2()
-    .child(div().w_20().flex_none().text_xs().truncate().child(label))
     .child(
       div()
+        .w_20()
+        .flex_none()
+        .text_xs()
+        .truncate()
+        .when(silent, (el) => el.text_color(theme.muted_foreground))
+        .child(label)
+    )
+    .child(
+      div()
+        .relative()
         .flex_1()
         .h_1p5()
         .rounded_full()
@@ -1671,15 +1745,20 @@ function levelRow(label: string, level: Level, theme: Theme): Element {
         .child(
           div()
             .h_full()
-            .w(`${pct}%`)
+            .w(`${toPct(level.peak_dbfs)}%`)
             .rounded_full()
-            .bg(
-              band === 'ok'
-                ? ONLINE_DOT
-                : band === 'warn'
-                  ? WARNING_DOT
-                  : RECORDING_DOT
-            )
+            .bg(bandColor(level.peak_dbfs))
+        )
+        .when(hold !== undefined && hold > -60, (el) =>
+          el.child(
+            div()
+              .absolute()
+              .top_0()
+              .h_full()
+              .w_0p5()
+              .left(`${toPct(hold)}%`)
+              .bg(bandColor(hold))
+          )
         )
     )
     .child(
@@ -1691,9 +1770,11 @@ function levelRow(label: string, level: Level, theme: Theme): Element {
         .font_family(theme.typography.mono)
         .text_color(theme.muted_foreground)
         .child(
-          level.peak_dbfs <= LEVEL_FLOOR_DBFS
-            ? '-inf'
-            : level.peak_dbfs.toFixed(1)
+          silent
+            ? 'silent'
+            : level.peak_dbfs <= LEVEL_FLOOR_DBFS
+              ? '-inf'
+              : level.peak_dbfs.toFixed(1)
         )
     );
 }

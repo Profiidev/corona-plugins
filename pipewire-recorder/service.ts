@@ -542,6 +542,12 @@ function globalArgs(): string[] {
     String(Math.max(0, Math.round(get('trackEndGraceMs'))))
   );
   args.push('--language', language === 'auto' ? '' : language);
+  args.push('--pre-roll-ms', String(preRollMs()));
+  const spoolDir = get('spoolDir').trim();
+  if (spoolDir) {
+    args.push('--spool-dir', spoolDir);
+  }
+  args.push('--spool-threshold-mib', String(spoolThresholdMib()));
   return args;
 }
 
@@ -601,6 +607,22 @@ function coalesce(label: string, run: () => Promise<void>): () => void {
 }
 
 const scheduleOutputFormatSync = coalesce('output format', sendOutputFormat);
+
+const preRollMs = (): number =>
+  Math.max(0, Math.min(5000, Math.round(get('preRollMs'))));
+const spoolThresholdMib = (): number =>
+  Math.max(0, Math.round(get('spoolThresholdMib')));
+
+const scheduleSpoolSync = coalesce('spool', async () => {
+  // Daemons without `disk_spool` have no spool to configure
+  if (hasCapability(current, 'disk_spool')) {
+    await sendCommand({
+      cmd: 'set_spool',
+      spool_dir: get('spoolDir').trim() || null,
+      threshold_mib: spoolThresholdMib()
+    });
+  }
+});
 
 const scheduleEnrichmentProvidersSync = coalesce(
   'enrichment providers',
@@ -663,6 +685,15 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
           cmd: 'set_track_end_grace',
           track_end_grace_ms: Math.max(0, Math.round(Number(value)))
         });
+        break;
+      }
+      case 'preRollMs': {
+        await sendCommand({ cmd: 'set_pre_roll', pre_roll_ms: preRollMs() });
+        break;
+      }
+      case 'spoolDir':
+      case 'spoolThresholdMib': {
+        scheduleSpoolSync();
         break;
       }
       case 'language': {
@@ -867,7 +898,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       setState(
         'msg',
         event.outputs.length > 0
-          ? `Split: ${event.outputs.map((out) => path.basename(out)).join(', ')}`
+          ? `Created ${event.outputs.map((out) => path.basename(out)).join(', ')}`
           : `✗ Nothing to split in ${path.basename(event.source_path)}`
       );
       break;

@@ -88,6 +88,7 @@ const levelsEvent = parseEvent(
         clipping: false,
         name: 'USB Microphone',
         peak_dbfs: -9.1,
+        peak_hold_dbfs: -6.5,
         rms_dbfs: -15.2,
         silent: false
       }
@@ -103,6 +104,8 @@ check('levels peak', levelsEvent.peak_dbfs, -12.4);
 check('levels clamp above 0', levelsEvent.channels[1].peak_dbfs, 0);
 check('levels bad rms -> floor', levelsEvent.channels[1].rms_dbfs, -120);
 check('levels source name', levelsEvent.sources[0].name, 'USB Microphone');
+check('levels source peak hold', levelsEvent.sources[0].peak_hold_dbfs, -6.5);
+check('levels peak hold optional', 'peak_hold_dbfs' in levelsEvent, false);
 check(
   'levels do not touch snapshot',
   applyEvent(initialSnapshot(), levelsEvent).daemon,
@@ -122,6 +125,31 @@ check(
   mergeAudioLevels(null, idleEvent).sources.length,
   0
 );
+const idleWithSources = parseEvent(
+  '{"type":"audio_levels","peak_dbfs":-120,"rms_dbfs":-120,"peak_hold_dbfs":-200,"clipping":false,"channels":[],"sources":[{"name":"Mic","peak_dbfs":-120,"rms_dbfs":-120,"peak_hold_dbfs":-120,"clipping":false,"silent":true}]}'
+);
+if (idleWithSources?.type !== 'audio_levels') {
+  throw new Error('idle audio_levels with sources not parsed');
+}
+const idleSingle = parseEvent(
+  '{"type":"audio_levels","peak_dbfs":-120,"rms_dbfs":-120,"peak_hold_dbfs":-120,"clipping":false,"channels":[{"index":0,"peak_dbfs":-120,"rms_dbfs":-120,"peak_hold_dbfs":-120,"clipping":false}],"sources":[]}'
+);
+if (idleSingle?.type !== 'audio_levels') {
+  throw new Error('single-stream idle audio_levels not parsed');
+}
+check(
+  'peak-hold idle frame without sources drops stale source rows',
+  mergeAudioLevels(levelsEvent, idleSingle).sources.length,
+  0
+);
+check('peak hold clamped to floor', idleWithSources.peak_hold_dbfs, -120);
+const idleSourceMerged = mergeAudioLevels(levelsEvent, idleWithSources);
+check(
+  'idle frame sources replace rows',
+  idleSourceMerged.sources[0].name,
+  'Mic'
+);
+check('idle frame source silent', idleSourceMerged.sources[0].silent, true);
 check('band green', levelBand(-12.1), 'ok');
 check('band yellow', levelBand(-12), 'warn');
 check('band yellow top', levelBand(-3), 'warn');
@@ -136,6 +164,26 @@ checkJson('recording_split parsed', splitEvent, {
   source_path: '/r/a.flac',
   type: 'recording_split'
 });
+
+const recentEvent = parseEvent(
+  JSON.stringify({
+    entries: [
+      { file_path: '/r/a.flac', sources: ['Mic', 'Game', 3] },
+      { file_path: '/r/b.flac' },
+      null
+    ],
+    type: 'recent_tracks'
+  })
+);
+if (recentEvent?.type !== 'recent_tracks') {
+  throw new Error('recent_tracks not parsed');
+}
+checkJson('recent sources filtered', recentEvent.entries[0].sources, [
+  'Mic',
+  'Game'
+]);
+checkJson('recent sources absent -> empty', recentEvent.entries[1].sources, []);
+check('recent drops non-objects', recentEvent.entries.length, 2);
 
 // Legacy snapshot without any #25/#26/#27 additive fields
 const snapLine = JSON.stringify({
