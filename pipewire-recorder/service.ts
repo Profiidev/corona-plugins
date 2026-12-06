@@ -51,9 +51,18 @@ let enrichChild: ChildProcess | null = null;
 let restartRequested = false;
 // The recorder keeps its bitrate in its own config; the first snapshot of each run is checked against the setting
 let bitrateSynced = false;
-let outputFormatSyncScheduled = false;
-let enrichmentProvidersSyncScheduled = false;
+let pendingManualTargets: string[] | null = null;
+let pendingManualLayout: MultiStreamLayout | null = null;
 let wakeRunner: () => void = () => {};
+
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+function resetPendingManual(): void {
+  pendingManualTargets = null;
+  pendingManualLayout = null;
+}
 
 const targetSync = createTargetSync({
   getDaemonTarget: () =>
@@ -135,13 +144,15 @@ function resolveManualOptions(args: Args): ManualRecordingOptions | undefined {
     return undefined;
   }
   const parsed = parseManualOptions(args);
+  const activeTargets = pendingManualTargets ?? current.manual_targets;
+  const activeLayout = pendingManualLayout ?? current.manual_layout;
   const targets =
     parsed.targets && parsed.targets.length > 0
       ? parsed.targets
-      : current.manual_targets.length > 0
-        ? current.manual_targets
+      : activeTargets.length > 0
+        ? activeTargets
         : undefined;
-  const layout = parsed.layout ?? (targets ? current.manual_layout : undefined);
+  const layout = parsed.layout ?? (targets ? activeLayout : undefined);
   return {
     ...(layout ? { layout } : {}),
     ...(targets ? { targets } : {}),
@@ -160,7 +171,19 @@ async function applyManualTargets(
   if (layout) {
     payload.layout = layout;
   }
-  const prev = current;
+  const prevPendingTargets = pendingManualTargets;
+  const prevPendingLayout = pendingManualLayout;
+  const prevTargets = current.manual_targets;
+  const prevLayout = current.manual_layout;
+
+  const targetsChanged = !sameStringList(targets, prevTargets);
+  const layoutChanged = layout !== undefined && layout !== prevLayout;
+  if (targetsChanged) {
+    pendingManualTargets = targets;
+  }
+  if (layoutChanged) {
+    pendingManualLayout = layout;
+  }
   publish({
     ...current,
     ...(layout ? { manual_layout: layout } : {}),
@@ -169,7 +192,25 @@ async function applyManualTargets(
   try {
     await sendCommand(payload);
   } catch (error) {
-    publish(prev);
+    const revertTargets = targetsChanged && pendingManualTargets === targets;
+    const revertLayout = layoutChanged && pendingManualLayout === layout;
+    if (revertTargets) {
+      pendingManualTargets = prevPendingTargets;
+    }
+    if (revertLayout) {
+      pendingManualLayout = prevPendingLayout;
+    }
+    if (revertTargets || revertLayout) {
+      publish({
+        ...current,
+        ...(revertLayout
+          ? { manual_layout: prevPendingLayout ?? prevLayout }
+          : {}),
+        ...(revertTargets
+          ? { manual_targets: prevPendingTargets ?? prevTargets }
+          : {})
+      });
+    }
     throw error;
   }
   if (layout) {
@@ -237,7 +278,9 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
   },
   setManualTargets: async ({ layout, targets }) => {
     const cleaned =
-      targets === undefined ? current.manual_targets : parseStringList(targets);
+      targets === undefined
+        ? (pendingManualTargets ?? current.manual_targets)
+        : parseStringList(targets);
     const parsedLayout = parseOptionalLayout(layout);
     return applyManualTargets(cleaned, parsedLayout);
   },
@@ -312,11 +355,17 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
   },
   toggleManualTarget: async (args) => {
     const node = normalizeNodeState(args);
-    if (!node) {
+    if (
+      !node ||
+      (!node.node_name &&
+        !node.app_name &&
+        !node.binary_name &&
+        node.serial === 0)
+    ) {
       throw new Error('Invalid PipeWire node');
     }
     const next = toggleManualTarget(
-      current.manual_targets,
+      pendingManualTargets ?? current.manual_targets,
       node,
       args.isDevice === true,
       args.enabled === true
@@ -459,46 +508,38 @@ async function sendOutputFormat(): Promise<void> {
   });
 }
 
-function scheduleOutputFormatSync(): void {
-  if (outputFormatSyncScheduled) {
-    return;
-  }
-  outputFormatSyncScheduled = true;
-  queueMicrotask(() => {
-    outputFormatSyncScheduled = false;
-    if (!child) {
+function coalesce(label: string, run: () => Promise<void>): () => void {
+  let scheduled = false;
+  return () => {
+    if (scheduled) {
       return;
     }
-    void sendOutputFormat().catch((error: unknown) => {
-      console.warn(
-        `pipewire-recorder: applying output format: ${message(error)}`
-      );
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (!child) {
+        return;
+      }
+      void run().catch((error: unknown) => {
+        console.warn(`pipewire-recorder: applying ${label}: ${message(error)}`);
+      });
     });
-  });
+  };
 }
 
-function scheduleEnrichmentProvidersSync(): void {
-  if (enrichmentProvidersSyncScheduled) {
-    return;
-  }
-  enrichmentProvidersSyncScheduled = true;
-  queueMicrotask(() => {
-    enrichmentProvidersSyncScheduled = false;
-    if (!child) {
-      return;
-    }
-    void sendCommand({
+const scheduleOutputFormatSync = coalesce('output format', sendOutputFormat);
+
+const scheduleEnrichmentProvidersSync = coalesce(
+  'enrichment providers',
+  async () => {
+    await sendCommand({
       cmd: 'set_enrichment_providers',
       deezer_itunes: get('enrichFallback'),
       lrclib: get('enrichLyrics'),
       musicbrainz: get('enrichMusicbrainz')
-    }).catch((error: unknown) => {
-      console.warn(
-        `pipewire-recorder: applying enrichment providers: ${message(error)}`
-      );
     });
-  });
-}
+  }
+);
 
 async function applySettingChange(key: string, value: Value): Promise<void> {
   try {
@@ -576,6 +617,7 @@ async function runSupervisor(cx: Context): Promise<void> {
     restartRequested = false;
     bitrateSynced = false;
     targetSync.resetDaemon();
+    resetPendingManual();
     const wake = nextWake();
     publish({
       ...current,
@@ -621,6 +663,7 @@ async function runSupervisor(cx: Context): Promise<void> {
       if (child === proc) {
         child = null;
         targetSync.resetDaemon();
+        resetPendingManual();
       }
 
       if (restartRequested) {
@@ -643,6 +686,7 @@ async function runSupervisor(cx: Context): Promise<void> {
     } catch (error) {
       child = null;
       targetSync.resetDaemon();
+      resetPendingManual();
       const detail = message(error);
       publish({
         ...current,
@@ -663,7 +707,24 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   if (!event) {
     return;
   }
-  publish(applyEvent(current, event));
+  let next = applyEvent(current, event);
+  if (event.type === 'snapshot') {
+    if (pendingManualTargets !== null) {
+      if (sameStringList(event.manual_targets, pendingManualTargets)) {
+        pendingManualTargets = null;
+      } else {
+        next = { ...next, manual_targets: pendingManualTargets };
+      }
+    }
+    if (pendingManualLayout !== null) {
+      if (event.manual_layout === pendingManualLayout) {
+        pendingManualLayout = null;
+      } else {
+        next = { ...next, manual_layout: pendingManualLayout };
+      }
+    }
+  }
+  publish(next);
 
   switch (event.type) {
     case 'snapshot': {
@@ -711,6 +772,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
     }
     case 'error': {
       targetSync.resetDaemon();
+      resetPendingManual();
       setState('msg', `✗ ${event.message}`);
       break;
     }

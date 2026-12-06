@@ -847,12 +847,10 @@ export type TargetPair = {
 export type TargetSettingKey = 'mprisPlayer' | 'pipewireTarget';
 
 export type TargetSyncDeps = {
-  echoTimeoutMs?: number;
   getDaemonTarget: () => TargetPair | null;
   getSetting: (key: TargetSettingKey) => string;
   isRunning: () => boolean;
   onError?: (error: unknown) => void;
-  schedule?: (fn: () => void) => void;
   send: (target: TargetPair) => Promise<void>;
   setSetting: (key: TargetSettingKey, value: string) => void;
   startTimer?: (fn: () => void, ms: number) => () => void;
@@ -899,9 +897,7 @@ export function createTargetSync(deps: TargetSyncDeps): TargetSync {
   let pendingTarget: TargetPair | null = null;
   let scheduled = false;
 
-  const schedule = deps.schedule ?? queueMicrotask;
   const startTimer = deps.startTimer ?? defaultStartTimer;
-  const echoTimeoutMs = deps.echoTimeoutMs ?? DEFAULT_ECHO_TIMEOUT_MS;
 
   function cancelEchoTimer(key: TargetSettingKey): void {
     const cancel = cancelEchoTimers[key];
@@ -916,7 +912,7 @@ export function createTargetSync(deps: TargetSyncDeps): TargetSync {
     cancelEchoTimers[key] = startTimer(() => {
       cancelEchoTimers[key] = null;
       pendingEchoes[key].length = 0;
-    }, echoTimeoutMs);
+    }, DEFAULT_ECHO_TIMEOUT_MS);
   }
 
   function readDesired(): TargetPair {
@@ -955,7 +951,7 @@ export function createTargetSync(deps: TargetSyncDeps): TargetSync {
       return;
     }
     scheduled = true;
-    schedule(() => {
+    queueMicrotask(() => {
       scheduled = false;
       void flush();
     });
