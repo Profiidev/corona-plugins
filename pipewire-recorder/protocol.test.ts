@@ -25,6 +25,7 @@ import {
   mergeAudioLevels,
   parseEvent,
   percentToLinear,
+  spoolOutOfSync,
   toggleManualTarget,
   tuningArgs,
   widgetSummary
@@ -409,6 +410,8 @@ const modernSnapLine = JSON.stringify({
   },
   recording_enabled: true,
   silence_detection_enabled: true,
+  spool_dir: null,
+  spool_threshold_mib: 128,
   track: {
     album: 'Manual Recordings',
     artist: 'Manual',
@@ -483,6 +486,26 @@ check('modern spool_bytes', modernSnap.track?.spool_bytes, 1_503_238_554);
 check('legacy track omits spool_bytes', snap.track?.spool_bytes, undefined);
 check('modern pre_roll_ms', modernSnap.pre_roll_ms, 750);
 check('legacy omits pre_roll_ms', snap.pre_roll_ms, undefined);
+check('modern spool_dir null = default', modernSnap.spool_dir, null);
+check('modern spool_threshold_mib', modernSnap.spool_threshold_mib, 128);
+check('legacy omits spool_dir', snap.spool_dir, undefined);
+const emptyDirSnap = parseEvent(
+  '{"type":"snapshot","spool_dir":"","spool_threshold_mib":64}'
+);
+check(
+  'empty spool_dir = default',
+  emptyDirSnap?.type === 'snapshot' ? emptyDirSnap.spool_dir : 'x',
+  null
+);
+check('spool in sync', spoolOutOfSync(modernSnap, '', 128), false);
+check('spool threshold differs', spoolOutOfSync(modernSnap, '', 64), true);
+check('spool dir differs', spoolOutOfSync(modernSnap, '/s', 128), true);
+check(
+  'spool dir set matches',
+  spoolOutOfSync({ spool_dir: '/s', spool_threshold_mib: 64 }, '/s', 64),
+  false
+);
+check('legacy spool never out of sync', spoolOutOfSync(snap, '/s', 0), false);
 check('spool size', formatBytes(1_503_238_554), '1.4 GiB');
 check('spool size small', formatBytes(512), '512 B');
 check('spool size MiB', formatBytes(5 * 1024 * 1024), '5.0 MiB');

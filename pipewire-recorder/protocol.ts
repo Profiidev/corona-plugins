@@ -180,6 +180,9 @@ export type RecorderSnapshot = {
   track_end_grace_ms: number;
   /** Omitted by daemons without pre-roll. */
   pre_roll_ms?: number;
+  /** `null` = daemon default; both omitted by daemons without spool settings. */
+  spool_dir?: string | null;
+  spool_threshold_mib?: number;
   language: string;
   enrichment_enabled: boolean;
   musicbrainz: boolean;
@@ -587,6 +590,15 @@ export function parseEvent(line: string): IpcEvent | null {
             : undefined,
         pw_node: normalizeNodeState(parsed.pw_node),
         silence_detection_enabled: parsed.silence_detection_enabled === true,
+        spool_dir:
+          typeof parsed.spool_dir === 'string' || parsed.spool_dir === null
+            ? parsed.spool_dir || null
+            : undefined,
+        spool_threshold_mib:
+          typeof parsed.spool_threshold_mib === 'number' &&
+          Number.isFinite(parsed.spool_threshold_mib)
+            ? parsed.spool_threshold_mib
+            : undefined,
         track: normalizeTrackState(parsed.track)
       };
     }
@@ -669,6 +681,8 @@ export function applyEvent(
         pw_node: event.pw_node,
         recording_enabled: event.recording_enabled,
         silence_detection_enabled: event.silence_detection_enabled,
+        spool_dir: event.spool_dir,
+        spool_threshold_mib: event.spool_threshold_mib,
         track: event.track,
         track_end_grace_ms: event.track_end_grace_ms,
         virtual_sink: event.virtual_sink
@@ -935,6 +949,22 @@ export function tuningArgs(
     args.push('--spool-threshold-mib', String(spoolThresholdMib));
   }
   return args;
+}
+
+/**
+ * Whether a daemon reporting spool settings differs from the plugin's (empty
+ * folder = `null`). Daemons that report neither are never out of sync.
+ */
+export function spoolOutOfSync(
+  snap: Pick<RecorderSnapshot, 'spool_dir' | 'spool_threshold_mib'>,
+  spoolDir: string,
+  thresholdMib: number
+): boolean {
+  return (
+    (snap.spool_dir !== undefined && snap.spool_dir !== (spoolDir || null)) ||
+    (snap.spool_threshold_mib !== undefined &&
+      snap.spool_threshold_mib !== thresholdMib)
+  );
 }
 
 /** `set_level_meter` IPC command; `interval_ms` is omitted to use the daemon default. */

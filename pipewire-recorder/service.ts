@@ -30,6 +30,7 @@ import {
   mergeAudioLevels,
   normalizeNodeState,
   parseEvent,
+  spoolOutOfSync,
   toggleManualTarget,
   tuningArgs
 } from './protocol.ts';
@@ -611,14 +612,18 @@ const preRollMs = (): number =>
 const spoolThresholdMib = (): number =>
   Math.max(0, Math.round(get('spoolThresholdMib')));
 
+async function sendSpool(): Promise<void> {
+  await sendCommand({
+    cmd: 'set_spool',
+    spool_dir: get('spoolDir').trim() || null,
+    threshold_mib: spoolThresholdMib()
+  });
+}
+
 const scheduleSpoolSync = coalesce('spool', async () => {
   // Daemons without `disk_spool` have no spool to configure
   if (hasCapability(current, 'disk_spool')) {
-    await sendCommand({
-      cmd: 'set_spool',
-      spool_dir: get('spoolDir').trim() || null,
-      threshold_mib: spoolThresholdMib()
-    });
+    await sendSpool();
   }
 });
 
@@ -734,7 +739,9 @@ async function runSupervisor(cx: Context): Promise<void> {
       error: null,
       manual_recording: false,
       // Feature detection for `set_pre_roll` must wait for this daemon's first snapshot
-      pre_roll_ms: undefined
+      pre_roll_ms: undefined,
+      spool_dir: undefined,
+      spool_threshold_mib: undefined
     });
 
     let lastStderr: string | null = null;
@@ -871,7 +878,20 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
           void sendCommand({
             cmd: 'set_pre_roll',
             pre_roll_ms: preRollMs()
-          }).catch(() => {});
+          }).catch((error: unknown) => {
+            console.warn(
+              `pipewire-recorder: syncing pre-roll: ${message(error)}`
+            );
+          });
+        }
+        // Default spool settings pass no flags either, so a persisted value would win the same way
+        if (
+          hasCapability(next, 'disk_spool') &&
+          spoolOutOfSync(event, get('spoolDir').trim(), spoolThresholdMib())
+        ) {
+          void sendSpool().catch((error: unknown) => {
+            console.warn(`pipewire-recorder: syncing spool: ${message(error)}`);
+          });
         }
       }
       break;
