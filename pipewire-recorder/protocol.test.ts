@@ -26,6 +26,7 @@ import {
   parseEvent,
   percentToLinear,
   toggleManualTarget,
+  tuningArgs,
   widgetSummary
 } from './protocol.ts';
 
@@ -155,6 +156,17 @@ check('band yellow', levelBand(-12), 'warn');
 check('band yellow top', levelBand(-3), 'warn');
 check('band red', levelBand(-2.9), 'hot');
 
+// #28/#31 spawn flags only off the daemon defaults
+checkJson('tuning args at defaults', tuningArgs(0, '', 64), []);
+checkJson('tuning args changed', tuningArgs(1500, '/spool', 0), [
+  '--pre-roll-ms',
+  '1500',
+  '--spool-dir',
+  '/spool',
+  '--spool-threshold-mib',
+  '0'
+]);
+
 // #30 split
 const splitEvent = parseEvent(
   '{"type":"recording_split","source_path":"/r/a.flac","outputs":["/r/a - Mic.flac",3]}'
@@ -184,6 +196,22 @@ checkJson('recent sources filtered', recentEvent.entries[0].sources, [
 ]);
 checkJson('recent sources absent -> empty', recentEvent.entries[1].sources, []);
 check('recent drops non-objects', recentEvent.entries.length, 2);
+const savedEvent = parseEvent(
+  JSON.stringify({
+    entry: { file_path: '/r/c.flac', sources: ['Mic', 'Game'] },
+    index_count: 3,
+    type: 'track_saved'
+  })
+);
+if (savedEvent?.type !== 'track_saved') {
+  throw new Error('track_saved not parsed');
+}
+checkJson('track_saved sources', savedEvent.entry.sources, ['Mic', 'Game']);
+check(
+  'track_saved without entry dropped',
+  parseEvent('{"type":"track_saved","index_count":3}'),
+  null
+);
 
 // Legacy snapshot without any #25/#26/#27 additive fields
 const snapLine = JSON.stringify({

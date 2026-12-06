@@ -509,6 +509,14 @@ function records(list: unknown): Record<string, unknown>[] {
   return Array.isArray(list) ? list.filter(isRecord) : [];
 }
 
+/** `sources` is sent only for multi-source recordings; normalized to a string list. */
+function normalizeRecordedEntry(entry: Record<string, unknown>): RecordedEntry {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  return Object.assign(entry as RecordedEntry, {
+    sources: normalizeStringArray(entry.sources)
+  });
+}
+
 function normalizeAudioLevels(value: Record<string, unknown>): AudioLevels {
   return {
     ...normalizeLevel(value),
@@ -585,16 +593,17 @@ export function parseEvent(line: string): IpcEvent | null {
     if (parsed.type === 'audio_levels') {
       return { type: 'audio_levels', ...normalizeAudioLevels(parsed) };
     }
+    if (parsed.type === 'track_saved') {
+      return isRecord(parsed.entry)
+        ? { ...parsed, entry: normalizeRecordedEntry(parsed.entry) }
+        : null;
+    }
     if (parsed.type === 'recent_tracks') {
       return {
         ...parsed,
         entries: (Array.isArray(parsed.entries) ? parsed.entries : [])
           .filter((entry) => isRecord(entry))
-          .map((entry) =>
-            Object.assign(entry, {
-              sources: normalizeStringArray(entry.sources)
-            })
-          )
+          .map((entry) => normalizeRecordedEntry(entry))
       };
     }
     if (parsed.type === 'recording_split') {
@@ -904,6 +913,28 @@ export function buildManualCommand(
     payload.title = title;
   }
   return payload;
+}
+
+/**
+ * Spawn flags of the pre-roll and spool settings, passed only when not at the
+ * daemon default so daemons predating them still start.
+ */
+export function tuningArgs(
+  preRollMs: number,
+  spoolDir: string,
+  spoolThresholdMib: number
+): string[] {
+  const args: string[] = [];
+  if (preRollMs !== 0) {
+    args.push('--pre-roll-ms', String(preRollMs));
+  }
+  if (spoolDir) {
+    args.push('--spool-dir', spoolDir);
+  }
+  if (spoolThresholdMib !== 64) {
+    args.push('--spool-threshold-mib', String(spoolThresholdMib));
+  }
+  return args;
 }
 
 /** `set_level_meter` IPC command; `interval_ms` is omitted to use the daemon default. */

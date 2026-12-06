@@ -30,9 +30,10 @@ import {
   mergeAudioLevels,
   normalizeNodeState,
   parseEvent,
-  toggleManualTarget
+  toggleManualTarget,
+  tuningArgs
 } from './protocol.ts';
-import { isObject } from './state.ts';
+import { isObject, recentTracks } from './state.ts';
 
 type Args = Record<string, Value>;
 
@@ -542,12 +543,9 @@ function globalArgs(): string[] {
     String(Math.max(0, Math.round(get('trackEndGraceMs'))))
   );
   args.push('--language', language === 'auto' ? '' : language);
-  args.push('--pre-roll-ms', String(preRollMs()));
-  const spoolDir = get('spoolDir').trim();
-  if (spoolDir) {
-    args.push('--spool-dir', spoolDir);
-  }
-  args.push('--spool-threshold-mib', String(spoolThresholdMib()));
+  args.push(
+    ...tuningArgs(preRollMs(), get('spoolDir').trim(), spoolThresholdMib())
+  );
   return args;
 }
 
@@ -688,7 +686,10 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
         break;
       }
       case 'preRollMs': {
-        await sendCommand({ cmd: 'set_pre_roll', pre_roll_ms: preRollMs() });
+        // Only daemons reporting `pre_roll_ms` know `set_pre_roll`; older ones would answer with an error event
+        if (typeof current.pre_roll_ms === 'number') {
+          await sendCommand({ cmd: 'set_pre_roll', pre_roll_ms: preRollMs() });
+        }
         break;
       }
       case 'spoolDir':
@@ -731,7 +732,9 @@ async function runSupervisor(cx: Context): Promise<void> {
       capturing: false,
       daemon: 'starting',
       error: null,
-      manual_recording: false
+      manual_recording: false,
+      // Feature detection for `set_pre_roll` must wait for this daemon's first snapshot
+      pre_roll_ms: undefined
     });
 
     let lastStderr: string | null = null;
@@ -860,6 +863,16 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
         if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
           void sendOutputFormat().catch(() => {});
         }
+        // Default pre-roll passes no flag, so a value persisted by the daemon would otherwise win over the setting
+        if (
+          typeof event.pre_roll_ms === 'number' &&
+          event.pre_roll_ms !== preRollMs()
+        ) {
+          void sendCommand({
+            cmd: 'set_pre_roll',
+            pre_roll_ms: preRollMs()
+          }).catch(() => {});
+        }
       }
       break;
     }
@@ -877,6 +890,13 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
     case 'track_saved': {
       const { entry } = event;
       setState('msg', `Saved: ${entry.artist} – ${entry.title}`);
+      // Shows the new entry (and its Split/Mixdown) without waiting for the next `get_recent`
+      setState('recent', [
+        entry,
+        ...recentTracks()
+          .filter((e) => e.file_path !== entry.file_path)
+          .slice(0, 24)
+      ]);
       if (get('notifyOnSave')) {
         void notify({
           body: `${entry.artist} – ${entry.title} (${formatClock(entry.duration_ms)})`,
