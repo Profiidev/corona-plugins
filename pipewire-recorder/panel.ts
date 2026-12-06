@@ -1,4 +1,12 @@
-import { type Context, type Element, type Props, View, div } from 'corona/kit';
+import {
+  type Context,
+  type Element,
+  type Entity,
+  type Props,
+  View,
+  type ViewClass,
+  div
+} from 'corona/kit';
 import {
   Slider,
   SliderIndicator,
@@ -24,7 +32,7 @@ import {
 } from 'corona/component';
 import { type Value, call } from 'corona/plugin';
 import { type Settings, get } from 'corona/settings';
-import { closePanel } from 'corona/surface';
+import { closePanel, isPanelOpen } from 'corona/surface';
 import {
   type AudioNode,
   listStreams,
@@ -33,11 +41,14 @@ import {
 } from 'corona/pipewire';
 import {
   type BitExactBadge,
+  LEVEL_FLOOR_DBFS,
+  type Level,
   MULTI_STREAM_LAYOUTS,
   type NodeState,
   type RecorderSnapshot,
   type TrackState,
   bitExactBadge,
+  formatBytes,
   formatChannelSource,
   formatClock,
   formatMultiStreamLayout,
@@ -46,15 +57,18 @@ import {
   hasCapability,
   isLossy,
   isMultiStreamLayout,
+  levelBand,
   linearToPercent,
   matchesPipeWireTarget,
   percentToLinear
 } from './protocol.ts';
 import {
+  audioLevels,
   enriching,
   message,
   recentTracks,
   snapshot,
+  splitting,
   streams
 } from './state.ts';
 import {
@@ -96,12 +110,20 @@ export default class Panel extends View {
   declare private busy: Set<string>;
   declare private volume: SliderState;
   declare private dragging: boolean;
+  declare private meter: Entity;
+  declare private meterWanted: boolean;
 
   public init(_props: Props | undefined, cx: Context): void {
     this.tab = 0;
     this.page = 'main';
     this.busy = new Set();
     this.dragging = false;
+    // `Context.new` is typed as a construct signature in corona.d.ts; at runtime it is the `cx.new(Class)` method
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    this.meter = (cx as unknown as { new: (Class: ViewClass) => Entity }).new(
+      LevelMeter
+    );
+    this.meterWanted = false;
 
     this.playerInput = InputState('vlc', get('mprisPlayer'));
     this.targetInput = InputState('vlc', get('pipewireTarget'));
@@ -169,6 +191,13 @@ export default class Panel extends View {
     const snap = snapshot();
     const status = message();
     const loopback = this.loopbackNode(snap);
+
+    // Meter frames only while the panel is open; the service sends them once the daemon supports it
+    const open = isPanelOpen('main');
+    if (open !== this.meterWanted) {
+      this.meterWanted = open;
+      void call('setLevelMeter', { enabled: open }).catch((): null => null);
+    }
 
     if (loopback && !this.dragging) {
       const pct = linearToPercent(loopback.volume);
@@ -741,6 +770,9 @@ export default class Panel extends View {
   ): Element[] {
     return [
       section(theme, 'Current track', this.trackCard(snap, theme)),
+      ...(snap.capturing && hasCapability(snap, 'level_meter')
+        ? [section(theme, 'Levels', this.meter)]
+        : []),
       section(
         theme,
         'Listening volume (Virtual Sink)',
@@ -866,7 +898,11 @@ export default class Panel extends View {
             .text_xs()
             .font_family(theme.typography.mono)
             .text_color(theme.muted_foreground)
-            .child(formatClock(manualTrack.captured_ms))
+            .child(
+              manualTrack.spool_bytes === undefined
+                ? formatClock(manualTrack.captured_ms)
+                : `${formatClock(manualTrack.captured_ms)} · ${formatBytes(manualTrack.spool_bytes)} raw`
+            )
         )
         .child(
           h_flex()
@@ -1179,6 +1215,8 @@ export default class Panel extends View {
 
   private recentTab(snap: RecorderSnapshot, theme: Theme): Element[] {
     const entries = recentTracks();
+    const canSplit = hasCapability(snap, 'split_recording');
+    const splitPath = splitting();
     const headerRow = h_flex()
       .items_center()
       .justify_between()
@@ -1234,6 +1272,28 @@ export default class Panel extends View {
                 .font_family(theme.typography.mono)
                 .text_color(theme.muted_foreground)
                 .child(formatClock(entry.duration_ms))
+            )
+            // Shortcut: entries carry no layout, so every manual recording (the only multi-stream ones) offers it; upgrade if the index gains one
+            .when(canSplit && entry.album === 'Manual Recordings', (el) =>
+              el.children(
+                [false, true].map((mixdown) =>
+                  new Button(`pwr-${mixdown ? 'mix' : 'split'}-${idx}`)
+                    .cursor_pointer()
+                    .ghost()
+                    .size('small')
+                    .label(mixdown ? 'Mixdown' : 'Split')
+                    .tooltip(mixdown ? 'Create stereo mixdown' : 'Split tracks')
+                    .disabled(splitPath !== null)
+                    .loading(splitPath === entry.file_path)
+                    .on_click((_e, cx) =>
+                      this.run(
+                        'splitRecording',
+                        { filePath: entry.file_path, mixdown },
+                        cx
+                      )
+                    )
+                )
+              )
             )
             .child(
               iconButton(`pwr-copy-${idx}`, 'icons/copy.svg', 'Copy file path')
@@ -1548,6 +1608,96 @@ export default class Panel extends View {
   }
 }
 
+/** Live VU bars; its own view so ~12 frames/s render only the meter, not the panel. */
+class LevelMeter extends View {
+  public render(cx: Context): Element {
+    const theme = cx.theme();
+    const levels = audioLevels();
+    if (!levels) {
+      return group(theme, [
+        div()
+          .text_xs()
+          .text_color(theme.muted_foreground)
+          .child('Waiting for audio…')
+      ]);
+    }
+    const rows: [string, Level][] =
+      levels.sources.length > 0
+        ? levels.sources.map((src) => [src.name, src])
+        : levels.channels.map((ch) => [
+            levels.channels.length === 2
+              ? ch.index === 0
+                ? 'L'
+                : 'R'
+              : `Ch ${ch.index + 1}`,
+            ch
+          ]);
+    return group(theme, [
+      v_flex()
+        .gap_1p5()
+        .when(levels.clipping, (el) =>
+          el.child(
+            div()
+              .self_start()
+              .px_1p5()
+              .py_0p5()
+              .rounded_md()
+              .bg(tintedBg(RECORDING_DOT, 0.18))
+              .text_xs()
+              .font_semibold()
+              .text_color(RECORDING_DOT)
+              .child('CLIPPING')
+          )
+        )
+        .children(rows.map(([label, level]) => levelRow(label, level, theme)))
+    ]);
+  }
+}
+
+/** Bar spans -60..0 dBFS of the peak level. */
+function levelRow(label: string, level: Level, theme: Theme): Element {
+  const pct = Math.max(0, Math.min(100, ((level.peak_dbfs + 60) / 60) * 100));
+  const band = levelBand(level.peak_dbfs);
+  return h_flex()
+    .items_center()
+    .gap_2()
+    .child(div().w_20().flex_none().text_xs().truncate().child(label))
+    .child(
+      div()
+        .flex_1()
+        .h_1p5()
+        .rounded_full()
+        .bg(theme.muted)
+        .child(
+          div()
+            .h_full()
+            .w(`${pct}%`)
+            .rounded_full()
+            .bg(
+              band === 'ok'
+                ? ONLINE_DOT
+                : band === 'warn'
+                  ? WARNING_DOT
+                  : RECORDING_DOT
+            )
+        )
+    )
+    .child(
+      div()
+        .w_12()
+        .flex_none()
+        .text_right()
+        .text_xs()
+        .font_family(theme.typography.mono)
+        .text_color(theme.muted_foreground)
+        .child(
+          level.peak_dbfs <= LEVEL_FLOOR_DBFS
+            ? '-inf'
+            : level.peak_dbfs.toFixed(1)
+        )
+    );
+}
+
 function mprisMatchesNode(mprisPlayer: string, node: NodeState): boolean {
   const player = mprisPlayer.trim().toLowerCase();
   if (!player) {
@@ -1703,7 +1853,11 @@ function numberState(
   return state;
 }
 
-function section(theme: Theme, title: string, content: Element): Element {
+function section(
+  theme: Theme,
+  title: string,
+  content: Element | Entity
+): Element {
   return v_flex()
     .flex_none()
     .gap_1p5()

@@ -5,8 +5,10 @@ import {
   type TargetSettingKey,
   applyEvent,
   bitExactBadge,
+  buildLevelMeterCommand,
   buildManualCommand,
   createTargetSync,
+  formatBytes,
   formatChannelRange,
   formatChannelSource,
   formatChannelSources,
@@ -18,7 +20,9 @@ import {
   hasCapability,
   initialSnapshot,
   isLossy,
+  levelBand,
   linearToPercent,
+  mergeAudioLevels,
   parseEvent,
   percentToLinear,
   toggleManualTarget,
@@ -59,6 +63,79 @@ check('linear 1 -> 100%', linearToPercent(1), 100);
 
 check('parse ignores log line', parseEvent('INFO started daemon'), null);
 check('parse ignores unknown type', parseEvent('{"type":"bogus"}'), null);
+
+// #29 level meter
+checkJson('level meter on', buildLevelMeterCommand(true, 80), {
+  cmd: 'set_level_meter',
+  enabled: true,
+  interval_ms: 80
+});
+checkJson('level meter off', buildLevelMeterCommand(false), {
+  cmd: 'set_level_meter',
+  enabled: false
+});
+const levelsEvent = parseEvent(
+  JSON.stringify({
+    channels: [
+      { clipping: false, index: 0, peak_dbfs: -12.4, rms_dbfs: -18.7 },
+      { clipping: true, index: 1, peak_dbfs: 3, rms_dbfs: 'x' }
+    ],
+    clipping: true,
+    peak_dbfs: -12.4,
+    rms_dbfs: -18.7,
+    sources: [
+      {
+        clipping: false,
+        name: 'USB Microphone',
+        peak_dbfs: -9.1,
+        rms_dbfs: -15.2,
+        silent: false
+      }
+    ],
+    type: 'audio_levels'
+  })
+);
+if (levelsEvent?.type !== 'audio_levels') {
+  throw new Error('audio_levels not parsed');
+}
+check('levels clipping', levelsEvent.clipping, true);
+check('levels peak', levelsEvent.peak_dbfs, -12.4);
+check('levels clamp above 0', levelsEvent.channels[1].peak_dbfs, 0);
+check('levels bad rms -> floor', levelsEvent.channels[1].rms_dbfs, -120);
+check('levels source name', levelsEvent.sources[0].name, 'USB Microphone');
+check(
+  'levels do not touch snapshot',
+  applyEvent(initialSnapshot(), levelsEvent).daemon,
+  'starting'
+);
+const idleEvent = parseEvent(
+  '{"type":"audio_levels","peak_dbfs":-120,"rms_dbfs":-120,"clipping":false,"channels":[{"index":0,"peak_dbfs":-120,"rms_dbfs":-120,"clipping":false}],"sources":[]}'
+);
+if (idleEvent?.type !== 'audio_levels') {
+  throw new Error('idle audio_levels not parsed');
+}
+const idleMerged = mergeAudioLevels(levelsEvent, idleEvent);
+check('idle keeps source rows', idleMerged.sources[0].name, 'USB Microphone');
+check('idle floors source rows', idleMerged.sources[0].peak_dbfs, -120);
+check(
+  'idle without previous sources stays per-channel',
+  mergeAudioLevels(null, idleEvent).sources.length,
+  0
+);
+check('band green', levelBand(-12.1), 'ok');
+check('band yellow', levelBand(-12), 'warn');
+check('band yellow top', levelBand(-3), 'warn');
+check('band red', levelBand(-2.9), 'hot');
+
+// #30 split
+const splitEvent = parseEvent(
+  '{"type":"recording_split","source_path":"/r/a.flac","outputs":["/r/a - Mic.flac",3]}'
+);
+checkJson('recording_split parsed', splitEvent, {
+  outputs: ['/r/a - Mic.flac'],
+  source_path: '/r/a.flac',
+  type: 'recording_split'
+});
 
 // Legacy snapshot without any #25/#26/#27 additive fields
 const snapLine = JSON.stringify({
@@ -282,6 +359,7 @@ const modernSnapLine = JSON.stringify({
         target: 'alsa_input.usb_mic'
       }
     ],
+    spool_bytes: 1_503_238_554,
     status: 'recording',
     stream_silent: true,
     title: 'Podcast Ep 1',
@@ -324,6 +402,11 @@ check(
   true
 );
 check('modern manual_layout', modernSnap.manual_layout, 'multi_track');
+check('modern spool_bytes', modernSnap.track?.spool_bytes, 1_503_238_554);
+check('legacy track omits spool_bytes', snap.track?.spool_bytes, undefined);
+check('spool size', formatBytes(1_503_238_554), '1.4 GiB');
+check('spool size small', formatBytes(512), '512 B');
+check('spool size MiB', formatBytes(5 * 1024 * 1024), '5.0 MiB');
 checkJson('modern manual_targets', modernSnap.manual_targets, [
   'alsa_output.speakers',
   'alsa_input.usb_mic'

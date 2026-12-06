@@ -1,5 +1,6 @@
 import { type Value, getState } from 'corona/plugin';
 import type {
+  AudioLevels,
   RecordedEntry,
   RecorderSnapshot,
   StreamsInfo
@@ -71,4 +72,25 @@ export function message(): string | null {
 /** State `enriching`, true while `pipewire-recorder enrich` runs */
 export function enriching(): boolean {
   return getState('enriching') === true;
+}
+
+function isAudioLevels(value: Value): value is AudioLevels {
+  return (
+    isObject(value) &&
+    typeof value.peak_dbfs === 'number' &&
+    Array.isArray(value.channels) &&
+    Array.isArray(value.sources)
+  );
+}
+
+/** State `levels`, the last `audio_levels` frame; null while the meter is off */
+export function audioLevels(): AudioLevels | null {
+  const value = getState('levels');
+  return isAudioLevels(value) ? value : null;
+}
+
+/** State `splitting`, the recording a pending `split_recording` works on */
+export function splitting(): string | null {
+  const value = getState('splitting');
+  return typeof value === 'string' ? value : null;
 }

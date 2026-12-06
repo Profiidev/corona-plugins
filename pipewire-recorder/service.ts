@@ -8,16 +8,18 @@ import {
 } from 'corona/plugin';
 import { notify } from 'corona/notifications';
 import { pickFiles } from 'corona/desktop';
-import { closePanel, openPanel } from 'corona/surface';
+import { closePanel, isPanelOpen, openPanel } from 'corona/surface';
 import { type Settings, all, get, onChange, set } from 'corona/settings';
 import path from 'path';
 import process, { type ChildProcess } from 'process';
 import type { Context } from 'corona/kit';
 import {
+  type AudioLevels,
   type ManualRecordingOptions,
   type MultiStreamLayout,
   type RecorderSnapshot,
   applyEvent,
+  buildLevelMeterCommand,
   buildManualCommand,
   createTargetSync,
   formatClock,
@@ -25,6 +27,7 @@ import {
   hasCapability,
   initialSnapshot,
   isMultiStreamLayout,
+  mergeAudioLevels,
   normalizeNodeState,
   parseEvent,
   toggleManualTarget
@@ -54,9 +57,48 @@ let bitrateSynced = false;
 let pendingManualTargets: string[] | null = null;
 let pendingManualLayout: MultiStreamLayout | null = null;
 let wakeRunner: () => void = () => {};
+// Level meter: wanted while the panel is open; `levelMeterOn` is what this run's daemon was told
+const LEVEL_METER_INTERVAL_MS = 80;
+let levelMeterWanted = false;
+let levelMeterOn = false;
+let levels: AudioLevels | null = null;
+// The daemon answers `split_recording` without a request id: any `error` while one is pending is its failure
+// Shortcut: no timeout (long ffmpeg splits are queued daemon-side); a dropped reply blocks Split until the next error or restart
+let pendingSplit: string | null = null;
+
+function setPendingSplit(filePath: string | null): void {
+  pendingSplit = filePath;
+  setState('splitting', filePath);
+}
 
 function sameStringList(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+function setLevels(next: AudioLevels | null): void {
+  levels = next;
+  setState('levels', next);
+}
+
+/** Tells the daemon to start/stop `audio_levels` when wanted and supported. */
+function syncLevelMeter(): void {
+  const on = levelMeterWanted && hasCapability(current, 'level_meter');
+  if (on === levelMeterOn || !child) {
+    return;
+  }
+  levelMeterOn = on;
+  if (!on) {
+    setLevels(null);
+  }
+  void sendCommand(
+    buildLevelMeterCommand(on, on ? LEVEL_METER_INTERVAL_MS : undefined)
+  ).catch((error: unknown) => {
+    // Retry on the next snapshot instead of trusting a write that failed
+    if (levelMeterOn === on) {
+      levelMeterOn = !on;
+    }
+    console.warn(`pipewire-recorder: applying level meter: ${message(error)}`);
+  });
 }
 
 function resetPendingManual(): void {
@@ -276,6 +318,12 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     await sendCommand({ cmd: 'set_enabled', enabled: on });
     return on ? 'Recording resumed' : 'Recording paused';
   },
+  /** Called by the panel as it opens and closes. */
+  setLevelMeter: async ({ enabled }) => {
+    levelMeterWanted = enabled === true;
+    syncLevelMeter();
+    return null;
+  },
   setManualTargets: async ({ layout, targets }) => {
     const cleaned =
       targets === undefined
@@ -330,6 +378,27 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
   },
+  splitRecording: async ({ filePath, mixdown }) => {
+    if (typeof filePath !== 'string' || !filePath) {
+      throw new Error('No recording to split');
+    }
+    if (pendingSplit) {
+      throw new Error('A split is already running');
+    }
+    const mix = mixdown === true;
+    setPendingSplit(filePath);
+    try {
+      await sendCommand({
+        cmd: 'split_recording',
+        file_path: filePath,
+        mixdown: mix
+      });
+    } catch (error) {
+      setPendingSplit(null);
+      throw error;
+    }
+    return mix ? 'Creating stereo mixdown…' : 'Splitting tracks…';
+  },
   startManualRecording: async (args) => {
     await sendCommand(
       buildManualCommand('start_manual_recording', resolveManualOptions(args))
@@ -383,6 +452,10 @@ export default async function main(cx: Context): Promise<void> {
   // State outlives the service; drop the last run's feedback line and an enrich it killed
   setState('msg', null);
   setState('enriching', false);
+  setState('levels', null);
+  setState('splitting', null);
+  // A reloaded service must not miss a panel that is already open
+  levelMeterWanted = isPanelOpen('main');
 
   onChange((change) => {
     if ('secret' in change) {
@@ -616,6 +689,9 @@ async function runSupervisor(cx: Context): Promise<void> {
   while (true) {
     restartRequested = false;
     bitrateSynced = false;
+    // The meter is runtime-only: a new daemon starts with it off
+    levelMeterOn = false;
+    setLevels(null);
     targetSync.resetDaemon();
     resetPendingManual();
     const wake = nextWake();
@@ -664,6 +740,8 @@ async function runSupervisor(cx: Context): Promise<void> {
         child = null;
         targetSync.resetDaemon();
         resetPendingManual();
+        setLevels(null);
+        setPendingSplit(null);
       }
 
       if (restartRequested) {
@@ -687,6 +765,8 @@ async function runSupervisor(cx: Context): Promise<void> {
       child = null;
       targetSync.resetDaemon();
       resetPendingManual();
+      setLevels(null);
+      setPendingSplit(null);
       const detail = message(error);
       publish({
         ...current,
@@ -705,6 +785,17 @@ async function runSupervisor(cx: Context): Promise<void> {
 
 function handleEvent(event: ReturnType<typeof parseEvent>): void {
   if (!event) {
+    return;
+  }
+  // ~12 frames/s: keep them out of the `recorder` state so only the meter view renders again
+  if (event.type === 'audio_levels') {
+    if (isPanelOpen('main')) {
+      setLevels(mergeAudioLevels(levels, event));
+    } else {
+      // The panel closed without telling us (e.g. its view was dropped); while idle the daemon sends no frames and meters nothing
+      levelMeterWanted = false;
+      syncLevelMeter();
+    }
     return;
   }
   let next = applyEvent(current, event);
@@ -732,6 +823,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
         mpris_player: event.mpris_player,
         pipewire_target: event.pipewire_target
       });
+      syncLevelMeter();
       if (!bitrateSynced) {
         bitrateSynced = true;
         if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
@@ -770,9 +862,20 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       );
       break;
     }
+    case 'recording_split': {
+      setPendingSplit(null);
+      setState(
+        'msg',
+        event.outputs.length > 0
+          ? `Split: ${event.outputs.map((out) => path.basename(out)).join(', ')}`
+          : `✗ Nothing to split in ${path.basename(event.source_path)}`
+      );
+      break;
+    }
     case 'error': {
       targetSync.resetDaemon();
       resetPendingManual();
+      setPendingSplit(null);
       setState('msg', `✗ ${event.message}`);
       break;
     }

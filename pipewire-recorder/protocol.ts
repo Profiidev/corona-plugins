@@ -112,7 +112,25 @@ export type TrackState = {
   silent_ms: number;
   sources: ChannelSource[];
   layout: MultiStreamLayout | null;
+  /** Raw PCM bytes captured so far; omitted by daemons without `disk_spool`. */
+  spool_bytes?: number;
 };
+
+/** Levels in dBFS over the last meter interval, clamped to `-120..0`. */
+export type Level = {
+  peak_dbfs: number;
+  rms_dbfs: number;
+  clipping: boolean;
+};
+
+export type AudioLevels = Level & {
+  channels: (Level & { index: number })[];
+  /** Filled for multi-stream captures only. */
+  sources: (Level & { name: string; silent: boolean })[];
+};
+
+/** Floor of the daemon's level meter; a frame at the floor means no audio. */
+export const LEVEL_FLOOR_DBFS = -120;
 
 export type RecordedEntry = {
   track_id: string;
@@ -191,6 +209,15 @@ export type IpcEvent =
       type: 'index_verified';
       removed: number;
       remaining: number;
+    }
+  | ({
+      type: 'audio_levels';
+    } & AudioLevels)
+  | {
+      type: 'recording_split';
+      /** Canonical input path; may differ from the `file_path` that was sent. */
+      source_path: string;
+      outputs: string[];
     }
   | {
       type: 'error';
@@ -434,6 +461,10 @@ function normalizeTrackState(value: unknown): TrackState | null {
     layout: normalizeOptionalMultiStreamLayout(track.layout),
     ...(typeof track.manual === 'boolean' ? { manual: track.manual } : {}),
     reason: typeof track.reason === 'string' ? track.reason : null,
+    ...(typeof track.spool_bytes === 'number' &&
+    Number.isFinite(track.spool_bytes)
+      ? { spool_bytes: track.spool_bytes }
+      : {}),
     sample_rate:
       typeof track.sample_rate === 'number' &&
       Number.isFinite(track.sample_rate)
@@ -451,6 +482,41 @@ function normalizeTrackState(value: unknown): TrackState | null {
   };
 }
 
+function normalizeDbfs(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(LEVEL_FLOOR_DBFS, Math.min(0, value))
+    : LEVEL_FLOOR_DBFS;
+}
+
+function normalizeLevel(value: Record<string, unknown>): Level {
+  return {
+    clipping: value.clipping === true,
+    peak_dbfs: normalizeDbfs(value.peak_dbfs),
+    rms_dbfs: normalizeDbfs(value.rms_dbfs)
+  };
+}
+
+function records(list: unknown): Record<string, unknown>[] {
+  return Array.isArray(list) ? list.filter(isRecord) : [];
+}
+
+function normalizeAudioLevels(value: Record<string, unknown>): AudioLevels {
+  return {
+    ...normalizeLevel(value),
+    channels: records(value.channels).map((ch, i) =>
+      Object.assign(normalizeLevel(ch), {
+        index: typeof ch.index === 'number' ? ch.index : i
+      })
+    ),
+    sources: records(value.sources).map((src) =>
+      Object.assign(normalizeLevel(src), {
+        name: typeof src.name === 'string' ? src.name : '',
+        silent: src.silent === true
+      })
+    )
+  };
+}
+
 function isIpcEvent(value: unknown): value is IpcEvent {
   if (!isRecord(value) || !('type' in value)) {
     return false;
@@ -461,6 +527,8 @@ function isIpcEvent(value: unknown): value is IpcEvent {
     case 'recent_tracks':
     case 'streams':
     case 'index_verified':
+    case 'audio_levels':
+    case 'recording_split':
     case 'error': {
       return true;
     }
@@ -498,6 +566,17 @@ export function parseEvent(line: string): IpcEvent | null {
         pw_node: normalizeNodeState(parsed.pw_node),
         silence_detection_enabled: parsed.silence_detection_enabled === true,
         track: normalizeTrackState(parsed.track)
+      };
+    }
+    if (parsed.type === 'audio_levels') {
+      return { type: 'audio_levels', ...normalizeAudioLevels(parsed) };
+    }
+    if (parsed.type === 'recording_split') {
+      return {
+        outputs: normalizeStringArray(parsed.outputs),
+        source_path:
+          typeof parsed.source_path === 'string' ? parsed.source_path : '',
+        type: 'recording_split'
       };
     }
     if (parsed.type === 'streams') {
@@ -579,6 +658,8 @@ export function applyEvent(
     }
     case 'recent_tracks':
     case 'streams':
+    case 'audio_levels':
+    case 'recording_split':
     default: {
       return current;
     }
@@ -796,6 +877,57 @@ export function buildManualCommand(
     payload.title = title;
   }
   return payload;
+}
+
+/** `set_level_meter` IPC command; `interval_ms` is omitted to use the daemon default. */
+export function buildLevelMeterCommand(
+  enabled: boolean,
+  intervalMs?: number
+): Record<string, boolean | number | string> {
+  return intervalMs === undefined
+    ? { cmd: 'set_level_meter', enabled }
+    : { cmd: 'set_level_meter', enabled, interval_ms: Math.round(intervalMs) };
+}
+
+/**
+ * Applies an `audio_levels` frame. The idle frame (no audio, every level at the
+ * floor) carries no `sources`, so multi-stream meters keep their rows and drop
+ * to the floor instead of switching to per-channel rows.
+ */
+export function mergeAudioLevels(
+  prev: AudioLevels | null,
+  next: AudioLevels
+): AudioLevels {
+  const idle = next.peak_dbfs <= LEVEL_FLOOR_DBFS && next.sources.length === 0;
+  if (!idle || !prev || prev.sources.length === 0) {
+    return next;
+  }
+  const floor: Level = {
+    clipping: false,
+    peak_dbfs: LEVEL_FLOOR_DBFS,
+    rms_dbfs: LEVEL_FLOOR_DBFS
+  };
+  return {
+    ...next,
+    sources: prev.sources.map((src) => ({ ...src, ...floor }))
+  };
+}
+
+/** VU colour band of a peak level: green below -12 dBFS, yellow up to -3, red above. */
+export function levelBand(peakDbfs: number): 'ok' | 'warn' | 'hot' {
+  return peakDbfs < -12 ? 'ok' : peakDbfs <= -3 ? 'warn' : 'hot';
+}
+
+/** Binary size with one decimal, e.g. `1.4 GiB`. */
+export function formatBytes(bytes: number): string {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let value = Math.max(0, bytes);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
 }
 
 export function matchesPipeWireTarget(
