@@ -30,6 +30,8 @@ import {
   mergeAudioLevels,
   normalizeNodeState,
   parseEvent,
+  reconcileManual,
+  sameStringList,
   spoolOutOfSync,
   toggleManualTarget,
   tuningArgs
@@ -71,10 +73,6 @@ let pendingSplit: string | null = null;
 function setPendingSplit(filePath: string | null): void {
   pendingSplit = filePath;
   setState('splitting', filePath);
-}
-
-function sameStringList(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
 function setLevels(next: AudioLevels | null): void {
@@ -163,19 +161,14 @@ function parseStringList(value: Value): string[] {
     .filter((item) => item.length > 0);
 }
 
-function parseOptionalLayout(value: Value): MultiStreamLayout | undefined {
-  return isMultiStreamLayout(value) ? value : undefined;
-}
-
 function parseManualOptions(args: Args): ManualRecordingOptions {
   const opts: ManualRecordingOptions = {};
   const targets = parseStringList(args.targets);
   if (targets.length > 0) {
     opts.targets = targets;
   }
-  const layout = parseOptionalLayout(args.layout);
-  if (layout) {
-    opts.layout = layout;
+  if (isMultiStreamLayout(args.layout)) {
+    opts.layout = args.layout;
   }
   if (typeof args.title === 'string' && args.title.trim().length > 0) {
     opts.title = args.title.trim();
@@ -331,8 +324,10 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       targets === undefined
         ? (pendingManualTargets ?? current.manual_targets)
         : parseStringList(targets);
-    const parsedLayout = parseOptionalLayout(layout);
-    return applyManualTargets(cleaned, parsedLayout);
+    return applyManualTargets(
+      cleaned,
+      isMultiStreamLayout(layout) ? layout : undefined
+    );
   },
   /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
   setSetting: async ({ key, value }) => {
@@ -841,20 +836,13 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   }
   let next = applyEvent(current, event);
   if (event.type === 'snapshot') {
-    if (pendingManualTargets !== null) {
-      if (sameStringList(event.manual_targets, pendingManualTargets)) {
-        pendingManualTargets = null;
-      } else {
-        next = { ...next, manual_targets: pendingManualTargets };
-      }
-    }
-    if (pendingManualLayout !== null) {
-      if (event.manual_layout === pendingManualLayout) {
-        pendingManualLayout = null;
-      } else {
-        next = { ...next, manual_layout: pendingManualLayout };
-      }
-    }
+    const reconciled = reconcileManual(next, {
+      layout: pendingManualLayout,
+      targets: pendingManualTargets
+    });
+    next = reconciled.snap;
+    pendingManualLayout = reconciled.pending.layout;
+    pendingManualTargets = reconciled.pending.targets;
   }
   publish(next);
 

@@ -401,7 +401,7 @@ export default class Panel extends View {
       );
     }
 
-    const sections: Element[] = [
+    return [
       section(
         theme,
         'Recording',
@@ -645,8 +645,6 @@ export default class Panel extends View {
         ])
       )
     ];
-
-    return sections;
   }
 
   private loopbackNode(snap: RecorderSnapshot | null): AudioNode | null {

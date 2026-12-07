@@ -303,21 +303,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function isMultiStreamLayout(
   value: unknown
 ): value is MultiStreamLayout {
-  return (
-    value === 'separate_channels' ||
-    value === 'multi_track' ||
-    value === 'mix_down'
-  );
-}
-
-function normalizeMultiStreamLayout(value: unknown): MultiStreamLayout {
-  return isMultiStreamLayout(value) ? value : 'separate_channels';
-}
-
-function normalizeOptionalMultiStreamLayout(
-  value: unknown
-): MultiStreamLayout | null {
-  return isMultiStreamLayout(value) ? value : null;
+  return MULTI_STREAM_LAYOUTS.some((entry) => entry.id === value);
 }
 
 function normalizeBitExactStatus(value: unknown): BitExactStatus {
@@ -467,7 +453,7 @@ function normalizeTrackState(value: unknown): TrackState | null {
       Number.isFinite(track.duration_ms)
         ? track.duration_ms
         : 0,
-    layout: normalizeOptionalMultiStreamLayout(track.layout),
+    layout: isMultiStreamLayout(track.layout) ? track.layout : null,
     ...(typeof track.manual === 'boolean' ? { manual: track.manual } : {}),
     reason: typeof track.reason === 'string' ? track.reason : null,
     ...(typeof track.spool_bytes === 'number' &&
@@ -580,7 +566,9 @@ export function parseEvent(line: string): IpcEvent | null {
         ),
         bit_exact_strict: parsed.bit_exact_strict === true,
         capabilities: normalizeStringArray(parsed.capabilities),
-        manual_layout: normalizeMultiStreamLayout(parsed.manual_layout),
+        manual_layout: isMultiStreamLayout(parsed.manual_layout)
+          ? parsed.manual_layout
+          : 'separate_channels',
         manual_recording: parsed.manual_recording === true,
         manual_targets: normalizeStringArray(parsed.manual_targets),
         pre_roll_ms:
@@ -813,11 +801,9 @@ export function formatSilenceWarning(
 ): string {
   const isGerman = language?.toLowerCase().startsWith('de') === true;
   const base = isGerman ? 'Kein Signal (stumm)' : 'No signal (silent)';
-  if (silentMs >= 1000) {
-    const label = isGerman ? 'Kein Signal (stumm' : 'No signal (silent';
-    return `${label} · ${formatClock(silentMs)})`;
-  }
-  return base;
+  return silentMs >= 1000
+    ? base.replace(/\)$/, ` · ${formatClock(silentMs)})`)
+    : base;
 }
 
 export function bitExactBadge(snap: RecorderSnapshot): BitExactBadge | null {
@@ -914,13 +900,9 @@ export function buildManualCommand(
   if (options?.layout) {
     payload.layout = options.layout;
   }
-  if (options?.targets && options.targets.length > 0) {
-    const cleaned = options.targets
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0);
-    if (cleaned.length > 0) {
-      payload.targets = cleaned;
-    }
+  // Targets arrive cleaned: from `set_manual_targets` args or the daemon's own list
+  if (options?.targets?.length) {
+    payload.targets = options.targets;
   }
   const title = options?.title?.trim();
   if (title) {
@@ -1061,6 +1043,43 @@ export function toggleManualTarget(
     return current;
   }
   return [...current, manualTargetId(node, isDevice)];
+}
+
+export function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+/** Manual sources/layout sent to the daemon but not yet seen in a snapshot; null = nothing pending. */
+export type PendingManual = {
+  layout: MultiStreamLayout | null;
+  targets: string[] | null;
+};
+
+/**
+ * Keeps pending manual sources/layout over a snapshot so an older snapshot
+ * does not flip the panel back; a part the snapshot matches is confirmed.
+ */
+export function reconcileManual(
+  snap: RecorderSnapshot,
+  pending: PendingManual
+): { pending: PendingManual; snap: RecorderSnapshot } {
+  const targets =
+    pending.targets !== null &&
+    !sameStringList(snap.manual_targets, pending.targets)
+      ? pending.targets
+      : null;
+  const layout =
+    pending.layout !== null && snap.manual_layout !== pending.layout
+      ? pending.layout
+      : null;
+  return {
+    pending: { layout, targets },
+    snap: {
+      ...snap,
+      ...(targets ? { manual_targets: targets } : {}),
+      ...(layout ? { manual_layout: layout } : {})
+    }
+  };
 }
 
 export type TargetPair = {

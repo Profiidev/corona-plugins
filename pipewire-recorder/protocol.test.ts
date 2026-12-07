@@ -25,6 +25,7 @@ import {
   mergeAudioLevels,
   parseEvent,
   percentToLinear,
+  reconcileManual,
   spoolOutOfSync,
   toggleManualTarget,
   tuningArgs,
@@ -706,7 +707,7 @@ checkJson('manual cmd no args', buildManualCommand('start_manual_recording'), {
 checkJson(
   'manual cmd empty optionals omitted',
   buildManualCommand('toggle_manual_recording', {
-    targets: ['  '],
+    targets: [],
     title: '   '
   }),
   { cmd: 'toggle_manual_recording' }
@@ -725,6 +726,54 @@ checkJson(
     title: 'Interview'
   }
 );
+
+// Pending manual sources/layout over snapshots
+{
+  const snap = {
+    ...initialSnapshot(),
+    manual_layout: 'separate_channels' as const,
+    manual_targets: ['vlc']
+  };
+  const stale = reconcileManual(snap, {
+    layout: 'mix_down',
+    targets: ['vlc', 'mic']
+  });
+  checkJson('stale snapshot keeps pending targets', stale.snap.manual_targets, [
+    'vlc',
+    'mic'
+  ]);
+  check(
+    'stale snapshot keeps pending layout',
+    stale.snap.manual_layout,
+    'mix_down'
+  );
+  checkJson('stale snapshot stays pending', stale.pending, {
+    layout: 'mix_down',
+    targets: ['vlc', 'mic']
+  });
+  const confirmed = reconcileManual(
+    { ...snap, manual_targets: ['vlc', 'mic'] },
+    { layout: null, targets: ['vlc', 'mic'] }
+  );
+  checkJson('matching snapshot confirms targets', confirmed.pending, {
+    layout: null,
+    targets: null
+  });
+  const layoutOnly = reconcileManual(snap, {
+    layout: 'multi_track',
+    targets: null
+  });
+  checkJson(
+    'layout-only pending keeps snapshot targets',
+    layoutOnly.snap.manual_targets,
+    ['vlc']
+  );
+  check(
+    'layout-only pending overlays layout',
+    layoutOnly.snap.manual_layout,
+    'multi_track'
+  );
+}
 
 // Multi-select target toggling
 const sampleSink: NodeState = {
