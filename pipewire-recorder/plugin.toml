@@ -139,6 +139,34 @@ max = 30000
 step = 500
 
 [[settings]]
+key = "preRollMs"
+label = "Pre-roll (ms)"
+description = "Recent audio kept while capturing and prepended to a track the player announces late (0 = off)."
+type = "number"
+default = 0
+min = 0
+max = 5000
+step = 250
+
+[[settings]]
+key = "spoolDir"
+label = "Spool folder"
+description = "Where long recordings buffer raw audio on disk before encoding (empty = default)."
+type = "text"
+default = ""
+placeholder = "default"
+
+[[settings]]
+key = "spoolThresholdMib"
+label = "Spool threshold (MiB)"
+description = "Buffer automatic takes on disk once they exceed this size (0 = only manual recordings spool)."
+type = "number"
+default = 64
+min = 0
+max = 4096
+step = 16
+
+[[settings]]
 key = "language"
 label = "Language"
 description = "Language of skip reasons and errors."

@@ -8,19 +8,35 @@ import {
 } from 'corona/plugin';
 import { notify } from 'corona/notifications';
 import { pickFiles } from 'corona/desktop';
-import { closePanel, openPanel } from 'corona/surface';
+import { closePanel, isPanelOpen, openPanel } from 'corona/surface';
 import { type Settings, all, get, onChange, set } from 'corona/settings';
 import path from 'path';
 import process, { type ChildProcess } from 'process';
 import type { Context } from 'corona/kit';
 import {
+  type AudioLevels,
+  type ManualRecordingOptions,
+  type MultiStreamLayout,
   type RecorderSnapshot,
   applyEvent,
+  buildLevelMeterCommand,
+  buildManualCommand,
+  createTargetSync,
   formatClock,
+  formatMultiStreamLayout,
+  hasCapability,
   initialSnapshot,
-  parseEvent
+  isMultiStreamLayout,
+  mergeAudioLevels,
+  normalizeNodeState,
+  parseEvent,
+  reconcileManual,
+  sameStringList,
+  spoolOutOfSync,
+  toggleManualTarget,
+  tuningArgs
 } from './protocol.ts';
-import { isObject } from './state.ts';
+import { isObject, recentTracks } from './state.ts';
 
 type Args = Record<string, Value>;
 
@@ -42,7 +58,78 @@ let enrichChild: ChildProcess | null = null;
 let restartRequested = false;
 // The recorder keeps its bitrate in its own config; the first snapshot of each run is checked against the setting
 let bitrateSynced = false;
+let pendingManualTargets: string[] | null = null;
+let pendingManualLayout: MultiStreamLayout | null = null;
 let wakeRunner: () => void = () => {};
+// Level meter: wanted while the panel is open; `levelMeterOn` is what this run's daemon was told
+const LEVEL_METER_INTERVAL_MS = 80;
+let levelMeterWanted = false;
+let levelMeterOn = false;
+let levels: AudioLevels | null = null;
+// The daemon answers `split_recording` without a request id: any `error` while one is pending is its failure
+// Shortcut: no timeout (long ffmpeg splits are queued daemon-side); a dropped reply blocks Split until the next error or restart
+let pendingSplit: string | null = null;
+
+function setPendingSplit(filePath: string | null): void {
+  pendingSplit = filePath;
+  setState('splitting', filePath);
+}
+
+function setLevels(next: AudioLevels | null): void {
+  levels = next;
+  setState('levels', next);
+}
+
+/** Tells the daemon to start/stop `audio_levels` when wanted and supported. */
+function syncLevelMeter(): void {
+  const on = levelMeterWanted && hasCapability(current, 'level_meter');
+  if (on === levelMeterOn || !child) {
+    return;
+  }
+  levelMeterOn = on;
+  if (!on) {
+    setLevels(null);
+  }
+  void sendCommand(
+    buildLevelMeterCommand(on, on ? LEVEL_METER_INTERVAL_MS : undefined)
+  ).catch((error: unknown) => {
+    // Retry on the next snapshot instead of trusting a write that failed
+    if (levelMeterOn === on) {
+      levelMeterOn = !on;
+    }
+    console.warn(`pipewire-recorder: applying level meter: ${message(error)}`);
+  });
+}
+
+function resetPendingManual(): void {
+  pendingManualTargets = null;
+  pendingManualLayout = null;
+}
+
+const targetSync = createTargetSync({
+  getDaemonTarget: () =>
+    current.daemon === 'running'
+      ? {
+          mpris_player: current.mpris_player,
+          pipewire_target: current.pipewire_target
+        }
+      : null,
+  getSetting: (key) => get(key),
+  isRunning: () => child !== null,
+  onError: (error) => {
+    console.warn(`pipewire-recorder: applying target: ${message(error)}`);
+  },
+  send: async (target) => {
+    await sendCommand({
+      cmd: 'set_target',
+      mpris_player: target.mpris_player,
+      pipewire_target: target.pipewire_target
+    });
+  },
+  setSetting: (key, value) => {
+    set(key, value);
+  }
+});
 
 async function nextWake(): Promise<void> {
   return new Promise((resolve) => {
@@ -62,6 +149,114 @@ function parseEnrichMode(mode: Value): EnrichMode {
     return mode;
   }
   return 'default';
+}
+
+function parseStringList(value: Value): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parseManualOptions(args: Args): ManualRecordingOptions {
+  const opts: ManualRecordingOptions = {};
+  const targets = parseStringList(args.targets);
+  if (targets.length > 0) {
+    opts.targets = targets;
+  }
+  if (isMultiStreamLayout(args.layout)) {
+    opts.layout = args.layout;
+  }
+  if (typeof args.title === 'string' && args.title.trim().length > 0) {
+    opts.title = args.title.trim();
+  }
+  return opts;
+}
+
+function resolveManualOptions(args: Args): ManualRecordingOptions | undefined {
+  if (!hasCapability(current, 'multi_stream')) {
+    return undefined;
+  }
+  const parsed = parseManualOptions(args);
+  const activeTargets = pendingManualTargets ?? current.manual_targets;
+  const activeLayout = pendingManualLayout ?? current.manual_layout;
+  const targets =
+    parsed.targets && parsed.targets.length > 0
+      ? parsed.targets
+      : activeTargets.length > 0
+        ? activeTargets
+        : undefined;
+  const layout = parsed.layout ?? (targets ? activeLayout : undefined);
+  return {
+    ...(layout ? { layout } : {}),
+    ...(targets ? { targets } : {}),
+    ...(parsed.title ? { title: parsed.title } : {})
+  };
+}
+
+async function applyManualTargets(
+  targets: string[],
+  layout?: MultiStreamLayout
+): Promise<string> {
+  const payload: Record<string, Value> = {
+    cmd: 'set_manual_targets',
+    targets
+  };
+  if (layout) {
+    payload.layout = layout;
+  }
+  const prevPendingTargets = pendingManualTargets;
+  const prevPendingLayout = pendingManualLayout;
+  const prevTargets = current.manual_targets;
+  const prevLayout = current.manual_layout;
+
+  const targetsChanged = !sameStringList(targets, prevTargets);
+  const layoutChanged = layout !== undefined && layout !== prevLayout;
+  if (targetsChanged) {
+    pendingManualTargets = targets;
+  }
+  if (layoutChanged) {
+    pendingManualLayout = layout;
+  }
+  publish({
+    ...current,
+    ...(layout ? { manual_layout: layout } : {}),
+    manual_targets: targets
+  });
+  try {
+    await sendCommand(payload);
+  } catch (error) {
+    const revertTargets = targetsChanged && pendingManualTargets === targets;
+    const revertLayout = layoutChanged && pendingManualLayout === layout;
+    if (revertTargets) {
+      pendingManualTargets = prevPendingTargets;
+    }
+    if (revertLayout) {
+      pendingManualLayout = prevPendingLayout;
+    }
+    if (revertTargets || revertLayout) {
+      publish({
+        ...current,
+        ...(revertLayout
+          ? { manual_layout: prevPendingLayout ?? prevLayout }
+          : {}),
+        ...(revertTargets
+          ? { manual_targets: prevPendingTargets ?? prevTargets }
+          : {})
+      });
+    }
+    throw error;
+  }
+  if (layout) {
+    return `Manual layout: ${formatMultiStreamLayout(layout)}`;
+  }
+  if (targets.length === 0) {
+    return 'Cleared manual capture sources';
+  }
+  return `Manual sources (${targets.length}): ${targets.join(', ')}`;
 }
 
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
@@ -106,10 +301,33 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     triggerRestart();
     return 'Restarting recorder…';
   },
+  setBitExactStrict: async ({ enabled }) => {
+    const on = enabled === true;
+    await sendCommand({ cmd: 'set_bit_exact_strict', enabled: on });
+    return on
+      ? 'Strict bit-exact mode enabled'
+      : 'Strict bit-exact mode disabled';
+  },
   setEnabled: async ({ enabled }) => {
     const on = enabled === true;
     await sendCommand({ cmd: 'set_enabled', enabled: on });
     return on ? 'Recording resumed' : 'Recording paused';
+  },
+  /** Called by the panel as it opens and closes. */
+  setLevelMeter: async ({ enabled }) => {
+    levelMeterWanted = enabled === true;
+    syncLevelMeter();
+    return null;
+  },
+  setManualTargets: async ({ layout, targets }) => {
+    const cleaned =
+      targets === undefined
+        ? (pendingManualTargets ?? current.manual_targets)
+        : parseStringList(targets);
+    return applyManualTargets(
+      cleaned,
+      isMultiStreamLayout(layout) ? layout : undefined
+    );
   },
   /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
   setSetting: async ({ key, value }) => {
@@ -126,15 +344,29 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     set(key, value);
     return null;
   },
-  setTarget: async ({ mprisPlayer, pipewireTarget }) => {
+  setSilenceDetection: async ({ enabled }) => {
+    const on = enabled === true;
+    await sendCommand({ cmd: 'set_silence_detection', enabled: on });
+    return on
+      ? 'Silent stream detection enabled'
+      : 'Silent stream detection disabled';
+  },
+  setTarget: async ({ allowEmpty, mprisPlayer, pipewireTarget, silent }) => {
     const player = String(mprisPlayer ?? '').trim();
     const target = String(pipewireTarget ?? '').trim();
-    if (!target) {
+    if (!target && allowEmpty !== true) {
       throw new Error('PipeWire target must not be empty');
     }
-    set('mprisPlayer', player);
-    set('pipewireTarget', target);
-    return player ? `Target: ${player} / ${target}` : `Target: ${target}`;
+    targetSync.setTarget(player, target);
+    if (silent === true) {
+      return null;
+    }
+    if (!player && !target) {
+      return 'Target cleared';
+    }
+    return player && target
+      ? `Target: ${player} / ${target}`
+      : `Target: ${player || target}`;
   },
   setVirtualSink: async ({ enabled }) => {
     const on = enabled === true;
@@ -143,8 +375,31 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
   },
-  startManualRecording: async () => {
-    await sendCommand({ cmd: 'start_manual_recording' });
+  splitRecording: async ({ filePath, mixdown }) => {
+    if (typeof filePath !== 'string' || !filePath) {
+      throw new Error('No recording to split');
+    }
+    if (pendingSplit) {
+      throw new Error('A split is already running');
+    }
+    const mix = mixdown === true;
+    setPendingSplit(filePath);
+    try {
+      await sendCommand({
+        cmd: 'split_recording',
+        file_path: filePath,
+        mixdown: mix
+      });
+    } catch (error) {
+      setPendingSplit(null);
+      throw error;
+    }
+    return mix ? 'Creating stereo mixdown…' : 'Splitting tracks…';
+  },
+  startManualRecording: async (args) => {
+    await sendCommand(
+      buildManualCommand('start_manual_recording', resolveManualOptions(args))
+    );
     return 'Manual recording started';
   },
   stopManualRecording: async () => {
@@ -156,12 +411,32 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     await sendCommand({ cmd: 'set_enabled', enabled: next });
     return next ? 'Recording resumed' : 'Recording paused';
   },
-  toggleManualRecording: async () => {
+  toggleManualRecording: async (args) => {
     const wasManual = current.manual_recording;
-    await sendCommand({ cmd: 'toggle_manual_recording' });
+    const opts = wasManual ? undefined : resolveManualOptions(args);
+    await sendCommand(buildManualCommand('toggle_manual_recording', opts));
     return wasManual
       ? 'Stopping manual recording…'
       : 'Manual recording started';
+  },
+  toggleManualTarget: async (args) => {
+    const node = normalizeNodeState(args);
+    if (
+      !node ||
+      (!node.node_name &&
+        !node.app_name &&
+        !node.binary_name &&
+        node.serial === 0)
+    ) {
+      throw new Error('Invalid PipeWire node');
+    }
+    const next = toggleManualTarget(
+      pendingManualTargets ?? current.manual_targets,
+      node,
+      args.isDevice === true,
+      args.enabled === true
+    );
+    return applyManualTargets(next);
   },
   verifyIndex: async () => {
     await sendCommand({ cmd: 'verify_index' });
@@ -174,10 +449,10 @@ export default async function main(cx: Context): Promise<void> {
   // State outlives the service; drop the last run's feedback line and an enrich it killed
   setState('msg', null);
   setState('enriching', false);
-
-  onCall((call) => {
-    void answer(call);
-  });
+  setState('levels', null);
+  setState('splitting', null);
+  // A reloaded service must not miss a panel that is already open
+  levelMeterWanted = isPanelOpen('main');
 
   onChange((change) => {
     if ('secret' in change) {
@@ -186,11 +461,16 @@ export default async function main(cx: Context): Promise<void> {
     void applySettingChange(change.key, change.value);
   });
 
+  onCall((call) => {
+    void answer(call);
+  });
+
   await runSupervisor(cx);
 }
 
 function readInitialSnapshot(): RecorderSnapshot {
   const language = get('language');
+  const target = targetSync.getDesiredTarget();
   return initialSnapshot({
     bitrate_kbps: get('bitrateKbps'),
     deezer_itunes: get('enrichFallback'),
@@ -198,11 +478,11 @@ function readInitialSnapshot(): RecorderSnapshot {
     enrichment_enabled: get('enrichment'),
     language: language === 'auto' ? 'en' : language,
     lrclib: get('enrichLyrics'),
-    mpris_player: get('mprisPlayer').trim(),
+    mpris_player: target.mpris_player,
     musicbrainz: get('enrichMusicbrainz'),
     output_dir: get('outputDir') || '~/Music/Recordings',
     output_format: get('outputFormat'),
-    pipewire_target: get('pipewireTarget').trim(),
+    pipewire_target: target.pipewire_target,
     recording_enabled: get('autoStart'),
     track_end_grace_ms: Math.max(0, Math.round(get('trackEndGraceMs'))),
     virtual_sink: get('virtualSink')
@@ -232,8 +512,8 @@ async function answer({ id, method, args }: Call): Promise<void> {
 function globalArgs(): string[] {
   const args: string[] = [];
   const outputDir = get('outputDir').trim();
-  const mprisPlayer = get('mprisPlayer').trim();
-  const pipewireTarget = get('pipewireTarget').trim();
+  const { mpris_player: mprisPlayer, pipewire_target: pipewireTarget } =
+    targetSync.getDesiredTarget();
   const virtualSink = get('virtualSink');
   const enforceUnity = get('enforceUnityVolume');
   const language = get('language');
@@ -259,6 +539,9 @@ function globalArgs(): string[] {
     String(Math.max(0, Math.round(get('trackEndGraceMs'))))
   );
   args.push('--language', language === 'auto' ? '' : language);
+  args.push(
+    ...tuningArgs(preRollMs(), get('spoolDir').trim(), spoolThresholdMib())
+  );
   return args;
 }
 
@@ -298,6 +581,59 @@ async function sendOutputFormat(): Promise<void> {
   });
 }
 
+function coalesce(label: string, run: () => Promise<void>): () => void {
+  let scheduled = false;
+  return () => {
+    if (scheduled) {
+      return;
+    }
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (!child) {
+        return;
+      }
+      void run().catch((error: unknown) => {
+        console.warn(`pipewire-recorder: applying ${label}: ${message(error)}`);
+      });
+    });
+  };
+}
+
+const scheduleOutputFormatSync = coalesce('output format', sendOutputFormat);
+
+const preRollMs = (): number =>
+  Math.max(0, Math.min(5000, Math.round(get('preRollMs'))));
+const spoolThresholdMib = (): number =>
+  Math.max(0, Math.round(get('spoolThresholdMib')));
+
+async function sendSpool(): Promise<void> {
+  await sendCommand({
+    cmd: 'set_spool',
+    spool_dir: get('spoolDir').trim() || null,
+    threshold_mib: spoolThresholdMib()
+  });
+}
+
+const scheduleSpoolSync = coalesce('spool', async () => {
+  // Daemons without `disk_spool` have no spool to configure
+  if (hasCapability(current, 'disk_spool')) {
+    await sendSpool();
+  }
+});
+
+const scheduleEnrichmentProvidersSync = coalesce(
+  'enrichment providers',
+  async () => {
+    await sendCommand({
+      cmd: 'set_enrichment_providers',
+      deezer_itunes: get('enrichFallback'),
+      lrclib: get('enrichLyrics'),
+      musicbrainz: get('enrichMusicbrainz')
+    });
+  }
+);
+
 async function applySettingChange(key: string, value: Value): Promise<void> {
   try {
     switch (key) {
@@ -308,17 +644,12 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
       case 'enrichMusicbrainz':
       case 'enrichLyrics':
       case 'enrichFallback': {
-        await sendCommand({
-          cmd: 'set_enrichment_providers',
-          deezer_itunes: get('enrichFallback'),
-          lrclib: get('enrichLyrics'),
-          musicbrainz: get('enrichMusicbrainz')
-        });
+        scheduleEnrichmentProvidersSync();
         break;
       }
       case 'outputFormat':
       case 'bitrateKbps': {
-        await sendOutputFormat();
+        scheduleOutputFormatSync();
         break;
       }
       case 'virtualSink': {
@@ -337,11 +668,7 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
       }
       case 'mprisPlayer':
       case 'pipewireTarget': {
-        await sendCommand({
-          cmd: 'set_target',
-          mpris_player: get('mprisPlayer').trim(),
-          pipewire_target: get('pipewireTarget').trim()
-        });
+        targetSync.onSettingChange(key, String(value));
         break;
       }
       case 'outputDir': {
@@ -356,6 +683,18 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
           cmd: 'set_track_end_grace',
           track_end_grace_ms: Math.max(0, Math.round(Number(value)))
         });
+        break;
+      }
+      case 'preRollMs': {
+        // Only daemons reporting `pre_roll_ms` know `set_pre_roll`; older ones would answer with an error event
+        if (typeof current.pre_roll_ms === 'number') {
+          await sendCommand({ cmd: 'set_pre_roll', pre_roll_ms: preRollMs() });
+        }
+        break;
+      }
+      case 'spoolDir':
+      case 'spoolThresholdMib': {
+        scheduleSpoolSync();
         break;
       }
       case 'language': {
@@ -382,13 +721,22 @@ async function runSupervisor(cx: Context): Promise<void> {
   while (true) {
     restartRequested = false;
     bitrateSynced = false;
+    // The meter is runtime-only: a new daemon starts with it off
+    levelMeterOn = false;
+    setLevels(null);
+    targetSync.resetDaemon();
+    resetPendingManual();
     const wake = nextWake();
     publish({
       ...current,
       capturing: false,
       daemon: 'starting',
       error: null,
-      manual_recording: false
+      manual_recording: false,
+      // Feature detection for `set_pre_roll` must wait for this daemon's first snapshot
+      pre_roll_ms: undefined,
+      spool_dir: undefined,
+      spool_threshold_mib: undefined
     });
 
     let lastStderr: string | null = null;
@@ -426,6 +774,10 @@ async function runSupervisor(cx: Context): Promise<void> {
       const status = await proc.wait();
       if (child === proc) {
         child = null;
+        targetSync.resetDaemon();
+        resetPendingManual();
+        setLevels(null);
+        setPendingSplit(null);
       }
 
       if (restartRequested) {
@@ -447,6 +799,10 @@ async function runSupervisor(cx: Context): Promise<void> {
       setState('msg', `✗ ${detail}`);
     } catch (error) {
       child = null;
+      targetSync.resetDaemon();
+      resetPendingManual();
+      setLevels(null);
+      setPendingSplit(null);
       const detail = message(error);
       publish({
         ...current,
@@ -467,14 +823,63 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   if (!event) {
     return;
   }
-  publish(applyEvent(current, event));
+  // ~12 frames/s: keep them out of the `recorder` state so only the meter view renders again
+  if (event.type === 'audio_levels') {
+    if (isPanelOpen('main')) {
+      setLevels(mergeAudioLevels(levels, event));
+    } else {
+      // The panel closed without telling us (e.g. its view was dropped); while idle the daemon sends no frames and meters nothing
+      levelMeterWanted = false;
+      syncLevelMeter();
+    }
+    return;
+  }
+  let next = applyEvent(current, event);
+  if (event.type === 'snapshot') {
+    const reconciled = reconcileManual(next, {
+      layout: pendingManualLayout,
+      targets: pendingManualTargets
+    });
+    next = reconciled.snap;
+    pendingManualLayout = reconciled.pending.layout;
+    pendingManualTargets = reconciled.pending.targets;
+  }
+  publish(next);
 
   switch (event.type) {
     case 'snapshot': {
+      targetSync.onSnapshot({
+        mpris_player: event.mpris_player,
+        pipewire_target: event.pipewire_target
+      });
+      syncLevelMeter();
       if (!bitrateSynced) {
         bitrateSynced = true;
         if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
           void sendOutputFormat().catch(() => {});
+        }
+        // Default pre-roll passes no flag, so a value persisted by the daemon would otherwise win over the setting
+        if (
+          typeof event.pre_roll_ms === 'number' &&
+          event.pre_roll_ms !== preRollMs()
+        ) {
+          void sendCommand({
+            cmd: 'set_pre_roll',
+            pre_roll_ms: preRollMs()
+          }).catch((error: unknown) => {
+            console.warn(
+              `pipewire-recorder: syncing pre-roll: ${message(error)}`
+            );
+          });
+        }
+        // Default spool settings pass no flags either, so a persisted value would win the same way
+        if (
+          hasCapability(next, 'disk_spool') &&
+          spoolOutOfSync(event, get('spoolDir').trim(), spoolThresholdMib())
+        ) {
+          void sendSpool().catch((error: unknown) => {
+            console.warn(`pipewire-recorder: syncing spool: ${message(error)}`);
+          });
         }
       }
       break;
@@ -493,6 +898,13 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
     case 'track_saved': {
       const { entry } = event;
       setState('msg', `Saved: ${entry.artist} – ${entry.title}`);
+      // Shows the new entry (and its Split/Mixdown) without waiting for the next `get_recent`
+      setState('recent', [
+        entry,
+        ...recentTracks()
+          .filter((e) => e.file_path !== entry.file_path)
+          .slice(0, 24)
+      ]);
       if (get('notifyOnSave')) {
         void notify({
           body: `${entry.artist} – ${entry.title} (${formatClock(entry.duration_ms)})`,
@@ -509,7 +921,20 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       );
       break;
     }
+    case 'recording_split': {
+      setPendingSplit(null);
+      setState(
+        'msg',
+        event.outputs.length > 0
+          ? `Created ${event.outputs.map((out) => path.basename(out)).join(', ')}`
+          : `✗ Nothing to split in ${path.basename(event.source_path)}`
+      );
+      break;
+    }
     case 'error': {
+      targetSync.resetDaemon();
+      resetPendingManual();
+      setPendingSplit(null);
       setState('msg', `✗ ${event.message}`);
       break;
     }
