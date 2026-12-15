@@ -90,7 +90,7 @@ export default class Panel extends View {
     this.sendTo = null;
     this.busy = new Set();
     this.search = InputState('Name, IP or OS');
-    // The bus keeps the state current; this catches up on what it rate-limited away
+    // The bus keeps the state current; this catches up on what it missed while down
     call('refresh').catch(() => {});
   }
 
