@@ -18,8 +18,11 @@ import { isObject, snapshot as last, recent } from './state.ts';
 const SOCKET = '/run/tailscale/tailscaled.sock';
 const LOCALAPI = 'http://local-tailscaled.sock/localapi/v0/';
 const HEADERS = { 'Sec-Tailscale': 'localapi' };
-/** Ipn.NotifyWatchOpt: initial state, no private keys, rate-limited netmaps */
-const WATCH_MASK = 2 | 16 | 256;
+/**
+ * Ipn.NotifyWatchOpt: initial state, no private keys. Not NotifyRateLimit (256):
+ * tailscaled 1.106 rejects it with HTTP 400, and no `BrowseToURL` arrives
+ */
+const WATCH_MASK = 2 | 16;
 const EXIT_ROUTES = ['0.0.0.0/0', '::/0'];
 const ADMIN: Record<string, string> = {
   'https://controlplane.tailscale.com':
