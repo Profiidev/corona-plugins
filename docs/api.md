@@ -153,17 +153,10 @@ Everything beyond pure computation is granted in `[capabilities]`. The user appr
 [capabilities]
 corona = ["notifications", "power"]
 storage = true
-fs = { read = [
-  "${pluginDir}",
+fs = { read = ["${pluginDir}", "${dataDir}"], write = [
   "${dataDir}"
-], write = [
-  "${dataDir}"
-], execute = [
-  "sh"
-] }
-network = { hosts = [
-  "api.example.com"
-], unix = [
+], execute = ["sh"] }
+network = { hosts = ["api.example.com"], unix = [
   "/run/tailscale/tailscaled.sock"
 ] }
 clipboard = { write = true }
@@ -518,10 +511,7 @@ title = "New Note"
 icon = "pencil"
 args = [
   { name = "text", kind = "text", optional = true },
-  { name = "tag", kind = "choice", choices = [
-    "work",
-    "home"
-  ], optional = true }
+  { name = "tag", kind = "choice", choices = ["work", "home"], optional = true }
 ]
 ```
 
