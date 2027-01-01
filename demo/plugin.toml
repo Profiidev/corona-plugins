@@ -82,15 +82,9 @@ default = "none"
 [capabilities]
 corona = ["notifications", "secrets", "desktop", "power", "dashboard"]
 # the PNG read as bytes for `image(Uint8Array)`; file handles write into the data dir
-fs = { read = [
-  "${pluginDir}",
+fs = { read = ["${pluginDir}", "${dataDir}"], write = [
   "${dataDir}"
-], write = [
-  "${dataDir}"
-], execute = [
-  "sh",
-  "date"
-] }
+], execute = ["sh", "date"] }
 # children get only these host variables; `sleep` inside `sh -c` needs the host's PATH
 process = { env = ["PATH"] }
 network = { hosts = ["example.com"], unix = ["/run/tailscale/tailscaled.sock"] }
